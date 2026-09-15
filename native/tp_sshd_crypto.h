@@ -110,14 +110,13 @@ int tp_aes256gcm_seal(
 /*
  * Verifies the GCM tag (last 16 bytes) and decrypts. Returns 0 on success
  * (plaintext written, length stored through plaintext_len_out), -1 on tag
- * mismatch / failure.
- *
- * NOTE on the failure contract: EVP GCM decryption writes the plaintext
- * optimistically before the tag is verified, so unlike the chacha functions
- * this cannot avoid touching plaintext_out. On failure the bytes written to
- * plaintext_out are zeroed (OPENSSL_cleanse) before -1 is returned; callers
- * must treat the buffer as undefined after a -1. Nothing is written through
- * plaintext_len_out on failure.
+ * mismatch / failure — on -1 nothing is written to plaintext_out or
+ * plaintext_len_out, exactly like the chacha functions. (EVP GCM verifies
+ * the tag only in EVP_DecryptFinal_ex, after DecryptUpdate has already
+ * produced plaintext, so the shim runs a verify pass into a stack scratch
+ * buffer FIRST and only decrypts into the caller's buffer once the tag is
+ * known good; each packet is therefore decrypted twice, which AES-NI /
+ * ARMv8 makes negligible.)
  *
  * plaintext_out must be caller-owned and >= ciphertext_and_tag_len - 16.
  * ciphertext_and_tag_len must be >= 16.

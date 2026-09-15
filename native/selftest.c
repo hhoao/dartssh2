@@ -254,17 +254,65 @@ int main(void) {
   check(memcmp(out, gcm_plaintext, 60) == 0, "gcm plaintext round-trips");
   group_end("gcm test case 16 (aes-256)");
 
-  /* ---- gcm: tamper ---- */
+  /* ---- gcm: tamper (tag or ciphertext byte -> -1, no output written) ---- */
+  uint8_t gcm_sealed[76];
   check(tp_aes256gcm_seal(gcm_key, gcm_iv, gcm_aad, 20, gcm_plaintext, 60,
-                          out) == 0,
+                          gcm_sealed) == 0,
         "gcm tamper setup returns 0");
-  out[75] ^= 0x01;
-  out_len = 0;
-  check(tp_aes256gcm_open(gcm_key, gcm_iv, gcm_aad, 20, out, 76, out,
+  gcm_sealed[75] ^= 0x01; /* tag byte */
+  memset(out, 0xCC, sizeof out);
+  out_len = 0xCC; /* sentinels: open must not touch either on failure */
+  check(tp_aes256gcm_open(gcm_key, gcm_iv, gcm_aad, 20, gcm_sealed, 76, out,
                           &out_len) == -1,
         "gcm tampered tag returns -1");
-  check(out_len == 0, "gcm tamper leaves plaintext_len untouched");
+  check(out_len == 0xCC, "gcm tampered tag leaves plaintext_len untouched");
+  for (size_t i = 0; i < 60; i++) {
+    if (out[i] != 0xCC) {
+      check(0, "gcm tampered tag writes no plaintext bytes");
+      break;
+    }
+  }
+  gcm_sealed[10] ^= 0x01; /* ciphertext byte (wrong plaintext under the tag) */
+  out_len = 0xCC;
+  check(tp_aes256gcm_open(gcm_key, gcm_iv, gcm_aad, 20, gcm_sealed, 76, out,
+                          &out_len) == -1,
+        "gcm tampered ciphertext returns -1");
+  check(out_len == 0xCC, "gcm tampered ct leaves plaintext_len untouched");
+  for (size_t i = 0; i < 60; i++) {
+    if (out[i] != 0xCC) {
+      check(0, "gcm tampered ct writes no plaintext bytes");
+      break;
+    }
+  }
   group_end("gcm tamper path");
+
+  /* ---- gcm: multi-chunk ciphertext (> one 512-byte scratch pass) ---- */
+  uint8_t big_sealed[1216]; /* 1200-byte ct + 16-byte tag: 3 scratch chunks */
+  uint8_t big_plain[1200], big_out[1200];
+  for (size_t i = 0; i < 1200; i++) big_plain[i] = (uint8_t)(i * 7 + 3);
+  check(tp_aes256gcm_seal(gcm_key, gcm_iv, gcm_aad, 20, big_plain, 1200,
+                          big_sealed) == 0,
+        "gcm multi-chunk seal returns 0");
+  out_len = 0;
+  check(tp_aes256gcm_open(gcm_key, gcm_iv, gcm_aad, 20, big_sealed, 1216,
+                          big_out, &out_len) == 0,
+        "gcm multi-chunk open returns 0");
+  check(out_len == 1200, "gcm multi-chunk open length is 1200");
+  check(memcmp(big_out, big_plain, 1200) == 0, "gcm multi-chunk round-trips");
+  big_sealed[700] ^= 0x80; /* inside the second scratch chunk */
+  memset(big_out, 0xCC, sizeof big_out);
+  out_len = 0xCC;
+  check(tp_aes256gcm_open(gcm_key, gcm_iv, gcm_aad, 20, big_sealed, 1216,
+                          big_out, &out_len) == -1,
+        "gcm multi-chunk tampered returns -1");
+  check(out_len == 0xCC, "gcm multi-chunk tamper leaves plaintext_len untouched");
+  for (size_t i = 0; i < 1200; i++) {
+    if (big_out[i] != 0xCC) {
+      check(0, "gcm multi-chunk tamper writes no plaintext bytes");
+      break;
+    }
+  }
+  group_end("gcm multi-chunk path");
 
   /* ---- gcm: empty AAD and empty plaintext ---- */
   out_len = 99;

@@ -432,6 +432,30 @@ int tp_aes256gcm_seal(
   return ok ? 0 : -1;
 }
 
+/*
+ * Creates an AES-256-GCM EVP decrypt context initialized for `key`/`iv`
+ * (12-byte IV) with `aad` fed as authenticated-only data, ready for
+ * EVP_DecryptUpdate of the ciphertext. Returns NULL on failure.
+ */
+static EVP_CIPHER_CTX *tp_gcm_decrypt_ctx(
+    const uint8_t key[32], const uint8_t iv[12],
+    const uint8_t *aad, size_t aad_len) {
+  EVP_CIPHER_CTX *ctx = EVP_CIPHER_CTX_new();
+  if (ctx == NULL) return NULL;
+
+  int outl = 0;
+  int ok = EVP_DecryptInit_ex(ctx, EVP_aes_256_gcm(), NULL, NULL, NULL) == 1 &&
+           EVP_CIPHER_CTX_ctrl(ctx, EVP_CTRL_GCM_SET_IVLEN, 12, NULL) == 1 &&
+           EVP_DecryptInit_ex(ctx, NULL, NULL, key, iv) == 1 &&
+           (aad_len == 0 ||
+            EVP_DecryptUpdate(ctx, NULL, &outl, aad, (int)aad_len) == 1);
+  if (!ok) {
+    EVP_CIPHER_CTX_free(ctx);
+    return NULL;
+  }
+  return ctx;
+}
+
 int tp_aes256gcm_open(
     const uint8_t key[32], const uint8_t iv[12],
     const uint8_t *aad, size_t aad_len,
@@ -446,29 +470,64 @@ int tp_aes256gcm_open(
 
   const size_t ct_len = ciphertext_and_tag_len - 16;
   if (ct_len > (size_t)INT_MAX) return -1;
+  const uint8_t *tag = ciphertext_and_tag + ct_len;
 
-  EVP_CIPHER_CTX *ctx = EVP_CIPHER_CTX_new();
+  /*
+   * EVP GCM verifies the tag only in EVP_DecryptFinal_ex, after
+   * EVP_DecryptUpdate has already written the plaintext — a single pass
+   * cannot honor the "no output written on -1" buffer contract. So the
+   * tag is verified FIRST (pass 1): the ciphertext is run through a
+   * throwaway context whose output goes to a fixed stack scratch buffer
+   * (EVP_DecryptUpdate is streaming, so it is fed in chunks), then
+   * SET_TAG + Final gives the constant-time verify. Only when the tag is
+   * known good is the packet decrypted again (pass 2) into the caller's
+   * buffer. On any failure of pass 1, neither plaintext_out nor
+   * plaintext_len_out is touched. The cost is decrypting each packet
+   * twice; GCM under AES-NI / ARMv8 crypto extensions makes that
+   * negligible next to the FFI crossing the caller saves.
+   */
+  EVP_CIPHER_CTX *ctx = tp_gcm_decrypt_ctx(key, iv, aad, aad_len);
   if (ctx == NULL) return -1;
 
   int outl = 0;
-  int ok = EVP_DecryptInit_ex(ctx, EVP_aes_256_gcm(), NULL, NULL, NULL) == 1 &&
-           EVP_CIPHER_CTX_ctrl(ctx, EVP_CTRL_GCM_SET_IVLEN, 12, NULL) == 1 &&
-           EVP_DecryptInit_ex(ctx, NULL, NULL, key, iv) == 1 &&
-           (aad_len == 0 ||
-            EVP_DecryptUpdate(ctx, NULL, &outl, aad, (int)aad_len) == 1) &&
-           (ct_len == 0 ||
-            (EVP_DecryptUpdate(ctx, plaintext_out, &outl, ciphertext_and_tag,
-                               (int)ct_len) == 1 &&
-             outl == (int)ct_len)) &&
-           EVP_CIPHER_CTX_ctrl(ctx, EVP_CTRL_GCM_SET_TAG, 16,
-                               (void *)(ciphertext_and_tag + ct_len)) == 1 &&
-           EVP_DecryptFinal_ex(ctx, plaintext_out + ct_len, &outl) == 1;
+  int ok = 1;
+  uint8_t scratch[512];
+  size_t done = 0;
+  while (done < ct_len) {
+    size_t n = ct_len - done;
+    if (n > sizeof scratch) n = sizeof scratch;
+    if (EVP_DecryptUpdate(ctx, scratch, &outl, ciphertext_and_tag + done,
+                          (int)n) != 1 ||
+        (size_t)outl != n) {
+      ok = 0;
+      break;
+    }
+    done += n;
+  }
+  if (ok) {
+    ok = EVP_CIPHER_CTX_ctrl(ctx, EVP_CTRL_GCM_SET_TAG, 16,
+                             (void *)tag) == 1 &&
+         EVP_DecryptFinal_ex(ctx, scratch, &outl) == 1;
+  }
+  EVP_CIPHER_CTX_free(ctx);
+  if (!ok) return -1; /* tag mismatch: nothing written to the caller */
+
+  /* Pass 2: the tag is known good; deliver the plaintext. Every step here
+   * mirrors the just-succeeded pass 1 with a fresh context, so a failure
+   * is not reachable from attacker-controlled input — if libcrypto fails
+   * anyway, the contract is still guarded by cleansing the output. */
+  ctx = tp_gcm_decrypt_ctx(key, iv, aad, aad_len);
+  if (ctx == NULL) return -1;
+
+  ok = (ct_len == 0 ||
+        (EVP_DecryptUpdate(ctx, plaintext_out, &outl, ciphertext_and_tag,
+                           (int)ct_len) == 1 &&
+         (size_t)outl == ct_len)) &&
+       EVP_CIPHER_CTX_ctrl(ctx, EVP_CTRL_GCM_SET_TAG, 16, (void *)tag) == 1 &&
+       EVP_DecryptFinal_ex(ctx, plaintext_out + ct_len, &outl) == 1;
 
   EVP_CIPHER_CTX_free(ctx);
   if (!ok) {
-    /* See the header: EVP GCM writes plaintext before verifying the tag, so
-     * on failure we cleanse the caller's buffer rather than leave key-
-     * dependent bytes behind. The caller must treat it as undefined. */
     OPENSSL_cleanse(plaintext_out, ct_len);
     return -1;
   }

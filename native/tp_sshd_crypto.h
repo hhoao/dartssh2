@@ -1,0 +1,135 @@
+/*
+ * tp_sshd_crypto.h — C shim over libcrypto for the two SSH packet-cipher
+ * families used by dartssh2/tp_sshd: OpenSSH EtM chacha20-poly1305 and
+ * AES-256-GCM.
+ *
+ * This shim is TRANSLATION-ONLY: it contains no crypto of its own except a
+ * public-domain Poly1305 (see tp_sshd_crypto.c for the rationale). All
+ * cipher and MAC strength comes from the system libcrypto (OpenSSL/LibreSSL
+ * EVP API, <openssl/evp.h>). Tasks 2-4 of the FFI crypto plan bind to the
+ * declarations below VERBATIM via dart:ffi — do not change signatures.
+ *
+ * Buffer contract (all functions): the shim NEVER allocates. All output
+ * buffers are caller-owned. All functions return 0 on success and -1 on any
+ * failure, with no output buffer left in a success-looking state (the exact
+ * failure behavior per function is documented on it).
+ */
+
+#ifndef TP_SSHD_CRYPTO_H
+#define TP_SSHD_CRYPTO_H
+
+#include <stddef.h>
+#include <stdint.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+/*
+ * OpenSSH EtM chacha20-poly1305 (PROTOCOL.chacha20poly1305).
+ *
+ * key is 64 bytes: K_1 (payload, bytes 0..31) and K_2 (length, bytes 32..63).
+ * nonce is 12 bytes: 4 zero bytes + sequence number big-endian (the OpenSSH
+ * construction; the Dart side builds it today — the shim takes it pre-built).
+ *
+ * The OpenSSH variant is NOT the RFC 8439 AEAD construction and therefore
+ * cannot use EVP_chacha20_poly1305 directly. Each call below is the raw
+ * AEAD-shaped core of the construction:
+ *
+ *   - the Poly1305 one-time key is the first 32 bytes of chacha20(K_1,
+ *     nonce, counter = 0);
+ *   - the whole plaintext is encrypted with chacha20(K_1, nonce, counter = 1);
+ *   - the 16-byte tag is Poly1305 over the byte stream `aad || ciphertext`
+ *     fed CONTINUOUSLY (no padding is inserted between aad and ciphertext;
+ *     the final partial block gets the standard Poly1305 0x01 padding).
+ *
+ * OpenSSH packets map onto this exactly: the caller encrypts the 4-byte
+ * packet length separately with tp_chacha20poly1305_crypt_length() (K_2,
+ * counter 0) and passes the ENCRYPTED length as `aad` with the packet body
+ * (everything after the length field) as `plaintext`. The resulting tag is
+ * then byte-identical to OpenSSH's Poly1305 over encrypted_length ||
+ * encrypted_body.
+ *
+ * Callers wanting the RFC 8439 AEAD tag instead (e.g. for the section 2.8.2
+ * known-answer vector) must pass `aad` already padded to a 16-byte multiple
+ * per RFC 8439 section 2.8.1 (pad16); the shim adds no inter-section padding.
+ *
+ * Returns 0 on success, -1 on failure (nothing written to the output buffer).
+ * ciphertext_and_tag_out must be caller-owned and >= plaintext_len + 16;
+ * the tag is appended after the ciphertext.
+ */
+int tp_chacha20poly1305_encrypt(
+    const uint8_t key[64], const uint8_t nonce[12],
+    const uint8_t *aad, size_t aad_len,
+    const uint8_t *plaintext, size_t plaintext_len,
+    uint8_t *ciphertext_and_tag_out);
+
+/*
+ * Verifies the tag (last 16 bytes of ciphertext_and_tag) in constant time,
+ * and only then decrypts the body. Returns 0 on success (plaintext written
+ * to plaintext_out, its length stored through plaintext_len_out), or -1 on
+ * tag mismatch / failure — on -1 nothing is written to plaintext_out or
+ * plaintext_len_out.
+ *
+ * plaintext_out must be caller-owned and >= ciphertext_and_tag_len - 16.
+ * ciphertext_and_tag_len must be >= 16.
+ */
+int tp_chacha20poly1305_decrypt(
+    const uint8_t key[64], const uint8_t nonce[12],
+    const uint8_t *aad, size_t aad_len,
+    const uint8_t *ciphertext_and_tag, size_t ciphertext_and_tag_len,
+    uint8_t *plaintext_out, size_t *plaintext_len_out);
+
+/*
+ * Encrypts/decrypts (chacha20 is symmetric: the same call serves both
+ * directions) the 4-byte OpenSSH packet-length field with K_2 (key bytes
+ * 32..63) at counter 0. This is the EtM step the transport needs BEFORE the
+ * rest of the packet arrives: it decrypts the length to learn how many more
+ * bytes to read, without authentication.
+ *
+ * Returns 0 on success, -1 on failure (nothing written).
+ */
+int tp_chacha20poly1305_crypt_length(
+    const uint8_t key[64], const uint8_t nonce[12],
+    const uint8_t length_in[4], uint8_t length_out[4]);
+
+/*
+ * AES-256-GCM: 32-byte key, 12-byte IV (SSH construction: iv || seq with
+ * carry, built Dart-side), 16-byte tag appended on seal / expected on open.
+ * AAD is passed through to GCM as-is. Returns 0 on success, -1 on failure
+ * (nothing written to the output buffer).
+ *
+ * ciphertext_and_tag_out must be caller-owned and >= plaintext_len + 16.
+ */
+int tp_aes256gcm_seal(
+    const uint8_t key[32], const uint8_t iv[12],
+    const uint8_t *aad, size_t aad_len,
+    const uint8_t *plaintext, size_t plaintext_len,
+    uint8_t *ciphertext_and_tag_out);
+
+/*
+ * Verifies the GCM tag (last 16 bytes) and decrypts. Returns 0 on success
+ * (plaintext written, length stored through plaintext_len_out), -1 on tag
+ * mismatch / failure.
+ *
+ * NOTE on the failure contract: EVP GCM decryption writes the plaintext
+ * optimistically before the tag is verified, so unlike the chacha functions
+ * this cannot avoid touching plaintext_out. On failure the bytes written to
+ * plaintext_out are zeroed (OPENSSL_cleanse) before -1 is returned; callers
+ * must treat the buffer as undefined after a -1. Nothing is written through
+ * plaintext_len_out on failure.
+ *
+ * plaintext_out must be caller-owned and >= ciphertext_and_tag_len - 16.
+ * ciphertext_and_tag_len must be >= 16.
+ */
+int tp_aes256gcm_open(
+    const uint8_t key[32], const uint8_t iv[12],
+    const uint8_t *aad, size_t aad_len,
+    const uint8_t *ciphertext_and_tag, size_t ciphertext_and_tag_len,
+    uint8_t *plaintext_out, size_t *plaintext_len_out);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif /* TP_SSHD_CRYPTO_H */

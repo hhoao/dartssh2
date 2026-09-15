@@ -17,4 +17,10 @@ doc/api/
 
 .vscode
 
-coverage/
+coverage
+
+# Locally built native shim artifacts (output of native/build.sh and the
+# native/selftest.c compile; the sources ARE committed)
+native/libtp_sshd_crypto.so
+native/selftest
+native/gcm_diff

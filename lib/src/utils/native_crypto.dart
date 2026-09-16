@@ -1,3 +1,4 @@
+import 'dart:convert';
 import 'dart:ffi';
 import 'dart:io';
 import 'dart:typed_data';
@@ -49,29 +50,28 @@ class NativeCrypto {
   //     const uint8_t *aad, size_t aad_len,
   //     const uint8_t *plaintext, size_t plaintext_len,
   //     uint8_t *ciphertext_and_tag_out);
-  static final int Function(
-          Pointer<Uint8>, Pointer<Uint8>,
-          Pointer<Uint8>, int,
-          Pointer<Uint8>, int,
-          Pointer<Uint8>) _chachaEncryptNative = _lib
-      .lookupFunction<
+  static final int Function(Pointer<Uint8>, Pointer<Uint8>, Pointer<Uint8>, int,
+          Pointer<Uint8>, int, Pointer<Uint8>) _chachaEncryptNative =
+      _lib.lookupFunction<
           Int32 Function(Pointer<Uint8>, Pointer<Uint8>, Pointer<Uint8>,
               UintPtr, Pointer<Uint8>, UintPtr, Pointer<Uint8>),
-          int Function(Pointer<Uint8>, Pointer<Uint8>, Pointer<Uint8>, int,
-              Pointer<Uint8>, int, Pointer<Uint8>)>(
-          'tp_chacha20poly1305_encrypt');
+          int Function(
+              Pointer<Uint8>,
+              Pointer<Uint8>,
+              Pointer<Uint8>,
+              int,
+              Pointer<Uint8>,
+              int,
+              Pointer<Uint8>)>('tp_chacha20poly1305_encrypt');
 
   // int tp_chacha20poly1305_decrypt(
   //     const uint8_t key[64], const uint8_t nonce[12],
   //     const uint8_t *aad, size_t aad_len,
   //     const uint8_t *ciphertext_and_tag, size_t ciphertext_and_tag_len,
   //     uint8_t *plaintext_out, size_t *plaintext_len_out);
-  static final int Function(
-          Pointer<Uint8>, Pointer<Uint8>,
-          Pointer<Uint8>, int,
-          Pointer<Uint8>, int,
-          Pointer<Uint8>, Pointer<UintPtr>) _chachaDecryptNative = _lib
-      .lookupFunction<
+  static final int Function(Pointer<Uint8>, Pointer<Uint8>, Pointer<Uint8>, int,
+          Pointer<Uint8>, int, Pointer<Uint8>, Pointer<UintPtr>)
+      _chachaDecryptNative = _lib.lookupFunction<
           Int32 Function(
               Pointer<Uint8>,
               Pointer<Uint8>,
@@ -81,18 +81,24 @@ class NativeCrypto {
               UintPtr,
               Pointer<Uint8>,
               Pointer<UintPtr>),
-          int Function(Pointer<Uint8>, Pointer<Uint8>, Pointer<Uint8>, int,
-              Pointer<Uint8>, int, Pointer<Uint8>, Pointer<UintPtr>)>(
-          'tp_chacha20poly1305_decrypt');
+          int Function(
+              Pointer<Uint8>,
+              Pointer<Uint8>,
+              Pointer<Uint8>,
+              int,
+              Pointer<Uint8>,
+              int,
+              Pointer<Uint8>,
+              Pointer<UintPtr>)>('tp_chacha20poly1305_decrypt');
 
   // int tp_chacha20poly1305_crypt_length(
   //     const uint8_t key[64], const uint8_t nonce[12],
   //     const uint8_t length_in[4], uint8_t length_out[4]);
-  static final int Function(Pointer<Uint8>, Pointer<Uint8>, Pointer<Uint8>,
-          Pointer<Uint8>) _chachaCryptLengthNative = _lib
-      .lookupFunction<
-          Int32 Function(Pointer<Uint8>, Pointer<Uint8>, Pointer<Uint8>,
-              Pointer<Uint8>),
+  static final int Function(
+          Pointer<Uint8>, Pointer<Uint8>, Pointer<Uint8>, Pointer<Uint8>)
+      _chachaCryptLengthNative = _lib.lookupFunction<
+          Int32 Function(
+              Pointer<Uint8>, Pointer<Uint8>, Pointer<Uint8>, Pointer<Uint8>),
           int Function(Pointer<Uint8>, Pointer<Uint8>, Pointer<Uint8>,
               Pointer<Uint8>)>('tp_chacha20poly1305_crypt_length');
 
@@ -101,12 +107,9 @@ class NativeCrypto {
   //     const uint8_t *aad, size_t aad_len,
   //     const uint8_t *plaintext, size_t plaintext_len,
   //     uint8_t *ciphertext_and_tag_out);
-  static final int Function(
-          Pointer<Uint8>, Pointer<Uint8>,
-          Pointer<Uint8>, int,
-          Pointer<Uint8>, int,
-          Pointer<Uint8>) _aesGcmSealNative = _lib
-      .lookupFunction<
+  static final int Function(Pointer<Uint8>, Pointer<Uint8>, Pointer<Uint8>, int,
+          Pointer<Uint8>, int, Pointer<Uint8>) _aesGcmSealNative =
+      _lib.lookupFunction<
           Int32 Function(Pointer<Uint8>, Pointer<Uint8>, Pointer<Uint8>,
               UintPtr, Pointer<Uint8>, UintPtr, Pointer<Uint8>),
           int Function(Pointer<Uint8>, Pointer<Uint8>, Pointer<Uint8>, int,
@@ -117,12 +120,9 @@ class NativeCrypto {
   //     const uint8_t *aad, size_t aad_len,
   //     const uint8_t *ciphertext_and_tag, size_t ciphertext_and_tag_len,
   //     uint8_t *plaintext_out, size_t *plaintext_len_out);
-  static final int Function(
-          Pointer<Uint8>, Pointer<Uint8>,
-          Pointer<Uint8>, int,
-          Pointer<Uint8>, int,
-          Pointer<Uint8>, Pointer<UintPtr>) _aesGcmOpenNative = _lib
-      .lookupFunction<
+  static final int Function(Pointer<Uint8>, Pointer<Uint8>, Pointer<Uint8>, int,
+          Pointer<Uint8>, int, Pointer<Uint8>, Pointer<UintPtr>)
+      _aesGcmOpenNative = _lib.lookupFunction<
           Int32 Function(
               Pointer<Uint8>,
               Pointer<Uint8>,
@@ -132,9 +132,15 @@ class NativeCrypto {
               UintPtr,
               Pointer<Uint8>,
               Pointer<UintPtr>),
-          int Function(Pointer<Uint8>, Pointer<Uint8>, Pointer<Uint8>, int,
-              Pointer<Uint8>, int, Pointer<Uint8>, Pointer<UintPtr>)>(
-          'tp_aes256gcm_open');
+          int Function(
+              Pointer<Uint8>,
+              Pointer<Uint8>,
+              Pointer<Uint8>,
+              int,
+              Pointer<Uint8>,
+              int,
+              Pointer<Uint8>,
+              Pointer<UintPtr>)>('tp_aes256gcm_open');
 
   // --------------------------------------------------------------------
   // Public API (the exact signatures plan tasks 3-4 call).
@@ -165,8 +171,8 @@ class NativeCrypto {
   /// then decrypts. Throws [ArgumentError] on tag mismatch (see the class
   /// doc comment for how that relates to the pure-Dart
   /// `InvalidCipherTextException` path).
-  static Uint8List chachaDecrypt(Uint8List key, Uint8List nonce,
-      Uint8List aad, Uint8List ciphertextAndTag) {
+  static Uint8List chachaDecrypt(Uint8List key, Uint8List nonce, Uint8List aad,
+      Uint8List ciphertextAndTag) {
     return _unseal(
       algorithm: 'chacha20-poly1305',
       unseal: _chachaDecryptNative,
@@ -249,40 +255,90 @@ class NativeCrypto {
   // --------------------------------------------------------------------
 
   /// Opens the shim at the documented location. Resolution order (hard,
-  /// no probing beyond this): `native/libtp_sshd_crypto.so` found by
-  /// walking up from the current directory and from the running script's
-  /// directory (when [Platform.script] is a real file URL — `dart run`
-  /// resolves the package root that way; under `dart test` the script URL
-  /// is compiled kernel in a temp directory, so the working-directory walk
-  /// is what finds the library).
+  /// no probing beyond this):
+  /// 1. `native/libtp_sshd_crypto.so` found by walking up from the current
+  ///    directory and from the running script's directory (when
+  ///    [Platform.script] is a real file URL — `dart run` resolves the
+  ///    package root that way; under `dart test` the script URL is compiled
+  ///    kernel in a temp directory, so the working-directory walk is what
+  ///    finds the library).
+  /// 2. The dartssh2 package root recorded in the package config, if any.
+  ///    This serves test suites of *other* packages that depend on dartssh2
+  ///    (e.g. tp_sshd's `dart test`): the shim lives inside the dartssh2
+  ///    package directory, which no upward walk from a sibling package can
+  ///    reach.
   ///
-  /// Assumption: tests and tools run from a directory at or below the
-  /// dartssh2 package root (the fork's own `dart test` gate always runs
-  /// from `client/packages/dartssh2`).
+  /// Assumption: direct runs of this package's own tests and tools start
+  /// from a directory at or below the dartssh2 package root (the fork's own
+  /// `dart test` gate always runs from `client/packages/dartssh2`), and
+  /// dependent packages run through their own package config.
   static DynamicLibrary _open() {
     final searched = <String>[];
+    for (final candidate in _candidatePaths()) {
+      searched.add(candidate);
+      if (File(candidate).existsSync()) {
+        try {
+          return DynamicLibrary.open(candidate);
+        } on Object catch (error) {
+          throw StateError(
+              'Failed to open $_libraryPath at $candidate: $error. '
+              'If the shim is stale, rebuild it with: $_buildCommand');
+        }
+      }
+    }
+    throw StateError('$_libraryPath not found (hard dependency, no fallback). '
+        'Searched: ${searched.join(', ')}. '
+        'Build it with: $_buildCommand');
+  }
+
+  /// Every candidate path, in the documented resolution order.
+  static Iterable<String> _candidatePaths() sync* {
     for (final root in _searchRoots()) {
       var dir = root;
       while (true) {
-        final candidate = dir.uri.resolve(_libraryPath).toFilePath();
-        searched.add(candidate);
-        if (File(candidate).existsSync()) {
-          try {
-            return DynamicLibrary.open(candidate);
-          } on Object catch (error) {
-            throw StateError(
-                'Failed to open $_libraryPath at $candidate: $error. '
-                'If the shim is stale, rebuild it with: $_buildCommand');
-          }
-        }
+        yield dir.uri.resolve(_libraryPath).toFilePath();
         if (dir.parent.path == dir.path) break;
         dir = dir.parent;
       }
     }
-    throw StateError(
-        '$_libraryPath not found (hard dependency, no fallback). '
-        'Searched: ${searched.join(', ')}. '
-        'Build it with: $_buildCommand');
+    yield* _packageConfigCandidates();
+  }
+
+  /// The shim path inside the dartssh2 package this isolate resolved
+  /// `package:dartssh2/...` imports from, if a package config says.
+  static Iterable<String> _packageConfigCandidates() sync* {
+    // Platform.packageConfig is the --packages path the VM was started with
+    // (dart run / dart test always set it); it is null in AOT snapshots,
+    // where the path walk above is the resolution strategy.
+    final configPath = Platform.packageConfig;
+    if (configPath == null) return;
+    final configUri = Uri.parse(configPath);
+    try {
+      final configFile = File.fromUri(configUri);
+      if (!configFile.existsSync()) return;
+      final config =
+          jsonDecode(configFile.readAsStringSync()) as Map<String, dynamic>;
+      final packages = config['packages'];
+      if (packages is! List) return;
+      for (final package in packages) {
+        if (package is Map<String, dynamic> && package['name'] == 'dartssh2') {
+          // Directory semantics for the package root: Uri.resolve replaces
+          // the last path segment of its base, so without the trailing
+          // slash '.../dartssh2' + 'native/...' would drop the package
+          // directory itself.
+          var root =
+              configUri.resolveUri(Uri.parse(package['rootUri'] as String));
+          if (!root.path.endsWith('/')) {
+            root = root.replace(path: '${root.path}/');
+          }
+          yield root.resolve(_libraryPath).toFilePath();
+          return;
+        }
+      }
+    } on Object {
+      // An unreadable or malformed package config only removes this
+      // resolution strategy; the path walk above is unchanged.
+    }
   }
 
   static List<Directory> _searchRoots() {
@@ -325,8 +381,7 @@ class NativeCrypto {
       final rv = seal(keyPointer, ivPointer, aadPointer, aad.length,
           plaintextPointer, plaintext.length, output);
       if (rv != 0) {
-        throw StateError(
-            '$algorithm: native seal failed (return code $rv)');
+        throw StateError('$algorithm: native seal failed (return code $rv)');
       }
       return Uint8List.fromList(output.asTypedList(outputLength));
     } finally {
@@ -354,7 +409,8 @@ class NativeCrypto {
     _requireLength(key, keyLength, 'key', algorithm);
     _requireLength(iv, ivLength, 'iv', algorithm);
     if (ciphertextAndTag.length < 16) {
-      throw ArgumentError.value(ciphertextAndTag.length,
+      throw ArgumentError.value(
+          ciphertextAndTag.length,
           'ciphertextAndTag.length',
           '$algorithm: input must be at least 16 bytes (the tag alone)');
     }

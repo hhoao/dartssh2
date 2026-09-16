@@ -1,0 +1,411 @@
+import 'dart:ffi';
+import 'dart:io';
+import 'dart:typed_data';
+
+import 'package:ffi/ffi.dart';
+
+/// Hard loader + bindings for the tp_sshd_crypto shim
+/// (native/tp_sshd_crypto.c, built by native/build.sh).
+///
+/// The library is a hard dependency: opening it is a late-bound static
+/// final, and the first use throws a descriptive [StateError] naming every
+/// path searched and the `native/build.sh` remedy when it cannot be opened.
+/// There is no pure-Dart fallback and no probing beyond the documented
+/// resolution order (see [_resolveLibraryPath]).
+///
+/// Auth-failure contract: the C functions return -1 on tag mismatch and this
+/// class maps that to [ArgumentError] (per the plan's loader contract).
+/// NOTE for the cipher swap (plan tasks 3-4): the pure-Dart path throws
+/// pointycastle's `InvalidCipherTextException` on auth failure today
+/// (`GCMBlockCipher.validateMac` for AES-GCM, and
+/// `OpenSSHChaCha20Poly1305.decryptPacket` for chacha20-poly1305), so the
+/// transport layer must map or catch BOTH exception types when switching to
+/// these bindings — this class will not change its type.
+///
+/// The buffer contract mirrors native/tp_sshd_crypto.h: the shim never
+/// allocates, output buffers are caller-owned, tags are appended on seal and
+/// expected as the last 16 bytes on open, and on failure nothing is written
+/// to the output buffers.
+class NativeCrypto {
+  NativeCrypto._();
+
+  static const String _libraryPath = 'native/libtp_sshd_crypto.so';
+
+  /// The remedy carried by the load-failure [StateError].
+  static const String _buildCommand =
+      'cd client/packages/dartssh2 && ./native/build.sh';
+
+  /// Throws [StateError] naming the searched paths and the native/build.sh
+  /// remedy if the library cannot be opened (hard dependency — no fallback).
+  static final DynamicLibrary _lib = _open();
+
+  // --------------------------------------------------------------------
+  // C ABI (native/tp_sshd_crypto.h — bound verbatim, do not change).
+  // size_t is bound as UintPtr (pointer-sized unsigned, identical layout).
+  // --------------------------------------------------------------------
+
+  // int tp_chacha20poly1305_encrypt(
+  //     const uint8_t key[64], const uint8_t nonce[12],
+  //     const uint8_t *aad, size_t aad_len,
+  //     const uint8_t *plaintext, size_t plaintext_len,
+  //     uint8_t *ciphertext_and_tag_out);
+  static final int Function(
+          Pointer<Uint8>, Pointer<Uint8>,
+          Pointer<Uint8>, int,
+          Pointer<Uint8>, int,
+          Pointer<Uint8>) _chachaEncryptNative = _lib
+      .lookupFunction<
+          Int32 Function(Pointer<Uint8>, Pointer<Uint8>, Pointer<Uint8>,
+              UintPtr, Pointer<Uint8>, UintPtr, Pointer<Uint8>),
+          int Function(Pointer<Uint8>, Pointer<Uint8>, Pointer<Uint8>, int,
+              Pointer<Uint8>, int, Pointer<Uint8>)>(
+          'tp_chacha20poly1305_encrypt');
+
+  // int tp_chacha20poly1305_decrypt(
+  //     const uint8_t key[64], const uint8_t nonce[12],
+  //     const uint8_t *aad, size_t aad_len,
+  //     const uint8_t *ciphertext_and_tag, size_t ciphertext_and_tag_len,
+  //     uint8_t *plaintext_out, size_t *plaintext_len_out);
+  static final int Function(
+          Pointer<Uint8>, Pointer<Uint8>,
+          Pointer<Uint8>, int,
+          Pointer<Uint8>, int,
+          Pointer<Uint8>, Pointer<UintPtr>) _chachaDecryptNative = _lib
+      .lookupFunction<
+          Int32 Function(
+              Pointer<Uint8>,
+              Pointer<Uint8>,
+              Pointer<Uint8>,
+              UintPtr,
+              Pointer<Uint8>,
+              UintPtr,
+              Pointer<Uint8>,
+              Pointer<UintPtr>),
+          int Function(Pointer<Uint8>, Pointer<Uint8>, Pointer<Uint8>, int,
+              Pointer<Uint8>, int, Pointer<Uint8>, Pointer<UintPtr>)>(
+          'tp_chacha20poly1305_decrypt');
+
+  // int tp_chacha20poly1305_crypt_length(
+  //     const uint8_t key[64], const uint8_t nonce[12],
+  //     const uint8_t length_in[4], uint8_t length_out[4]);
+  static final int Function(Pointer<Uint8>, Pointer<Uint8>, Pointer<Uint8>,
+          Pointer<Uint8>) _chachaCryptLengthNative = _lib
+      .lookupFunction<
+          Int32 Function(Pointer<Uint8>, Pointer<Uint8>, Pointer<Uint8>,
+              Pointer<Uint8>),
+          int Function(Pointer<Uint8>, Pointer<Uint8>, Pointer<Uint8>,
+              Pointer<Uint8>)>('tp_chacha20poly1305_crypt_length');
+
+  // int tp_aes256gcm_seal(
+  //     const uint8_t key[32], const uint8_t iv[12],
+  //     const uint8_t *aad, size_t aad_len,
+  //     const uint8_t *plaintext, size_t plaintext_len,
+  //     uint8_t *ciphertext_and_tag_out);
+  static final int Function(
+          Pointer<Uint8>, Pointer<Uint8>,
+          Pointer<Uint8>, int,
+          Pointer<Uint8>, int,
+          Pointer<Uint8>) _aesGcmSealNative = _lib
+      .lookupFunction<
+          Int32 Function(Pointer<Uint8>, Pointer<Uint8>, Pointer<Uint8>,
+              UintPtr, Pointer<Uint8>, UintPtr, Pointer<Uint8>),
+          int Function(Pointer<Uint8>, Pointer<Uint8>, Pointer<Uint8>, int,
+              Pointer<Uint8>, int, Pointer<Uint8>)>('tp_aes256gcm_seal');
+
+  // int tp_aes256gcm_open(
+  //     const uint8_t key[32], const uint8_t iv[12],
+  //     const uint8_t *aad, size_t aad_len,
+  //     const uint8_t *ciphertext_and_tag, size_t ciphertext_and_tag_len,
+  //     uint8_t *plaintext_out, size_t *plaintext_len_out);
+  static final int Function(
+          Pointer<Uint8>, Pointer<Uint8>,
+          Pointer<Uint8>, int,
+          Pointer<Uint8>, int,
+          Pointer<Uint8>, Pointer<UintPtr>) _aesGcmOpenNative = _lib
+      .lookupFunction<
+          Int32 Function(
+              Pointer<Uint8>,
+              Pointer<Uint8>,
+              Pointer<Uint8>,
+              UintPtr,
+              Pointer<Uint8>,
+              UintPtr,
+              Pointer<Uint8>,
+              Pointer<UintPtr>),
+          int Function(Pointer<Uint8>, Pointer<Uint8>, Pointer<Uint8>, int,
+              Pointer<Uint8>, int, Pointer<Uint8>, Pointer<UintPtr>)>(
+          'tp_aes256gcm_open');
+
+  // --------------------------------------------------------------------
+  // Public API (the exact signatures plan tasks 3-4 call).
+  // --------------------------------------------------------------------
+
+  /// OpenSSH EtM chacha20-poly1305. [key] is 64 bytes (K_1 || K_2) and
+  /// [nonce] is 12 bytes (4 zero bytes + the sequence number big-endian),
+  /// both built Dart-side per PROTOCOL.chacha20poly1305.
+  ///
+  /// The tag is appended to the returned buffer, whose length is
+  /// `plaintext.length + 16`. [aad] is fed to Poly1305 continuously before
+  /// the ciphertext (no inter-section padding) — the OpenSSH construction.
+  static Uint8List chachaEncrypt(
+      Uint8List key, Uint8List nonce, Uint8List aad, Uint8List plaintext) {
+    return _seal(
+      algorithm: 'chacha20-poly1305',
+      seal: _chachaEncryptNative,
+      key: key,
+      keyLength: 64,
+      iv: nonce,
+      ivLength: 12,
+      aad: aad,
+      plaintext: plaintext,
+    );
+  }
+
+  /// Verifies the tag (the last 16 bytes of [ciphertextAndTag]) and only
+  /// then decrypts. Throws [ArgumentError] on tag mismatch (see the class
+  /// doc comment for how that relates to the pure-Dart
+  /// `InvalidCipherTextException` path).
+  static Uint8List chachaDecrypt(Uint8List key, Uint8List nonce,
+      Uint8List aad, Uint8List ciphertextAndTag) {
+    return _unseal(
+      algorithm: 'chacha20-poly1305',
+      unseal: _chachaDecryptNative,
+      key: key,
+      keyLength: 64,
+      iv: nonce,
+      ivLength: 12,
+      aad: aad,
+      ciphertextAndTag: ciphertextAndTag,
+    );
+  }
+
+  /// Encrypts/decrypts (chacha20 is symmetric — the same call serves both
+  /// directions) the 4-byte OpenSSH packet-length field with K_2 (key bytes
+  /// 32..63) at counter 0. This is the unauthenticated EtM length step the
+  /// transport needs before the rest of the packet arrives.
+  static Uint8List chachaCryptLength(
+      Uint8List key, Uint8List nonce, Uint8List lengthBytes) {
+    _requireLength(key, 64, 'key', 'chacha20-poly1305');
+    _requireLength(nonce, 12, 'nonce', 'chacha20-poly1305');
+    _requireLength(lengthBytes, 4, 'lengthBytes', 'chacha20-poly1305');
+    final keyPointer = _dup(key);
+    final noncePointer = _dup(nonce);
+    final input = _dup(lengthBytes);
+    final output = malloc<Uint8>(4);
+    try {
+      final rv =
+          _chachaCryptLengthNative(keyPointer, noncePointer, input, output);
+      if (rv != 0) {
+        throw StateError(
+            'chacha20-poly1305: tp_chacha20poly1305_crypt_length failed '
+            '(return code $rv)');
+      }
+      return Uint8List.fromList(output.asTypedList(4));
+    } finally {
+      malloc
+        ..free(keyPointer)
+        ..free(noncePointer)
+        ..free(input)
+        ..free(output);
+    }
+  }
+
+  /// AES-256-GCM. [key] is 32 bytes, [iv] is 12 bytes (the SSH construction
+  /// `iv || seq` is built Dart-side). The tag is appended to the returned
+  /// buffer, whose length is `plaintext.length + 16`.
+  static Uint8List aesGcmSeal(
+      Uint8List key, Uint8List iv, Uint8List aad, Uint8List plaintext) {
+    return _seal(
+      algorithm: 'AES-256-GCM',
+      seal: _aesGcmSealNative,
+      key: key,
+      keyLength: 32,
+      iv: iv,
+      ivLength: 12,
+      aad: aad,
+      plaintext: plaintext,
+    );
+  }
+
+  /// Verifies the GCM tag (the last 16 bytes of [ciphertextAndTag]) and
+  /// decrypts. Throws [ArgumentError] on tag mismatch (see the class doc
+  /// comment).
+  static Uint8List aesGcmOpen(
+      Uint8List key, Uint8List iv, Uint8List aad, Uint8List ciphertextAndTag) {
+    return _unseal(
+      algorithm: 'AES-256-GCM',
+      unseal: _aesGcmOpenNative,
+      key: key,
+      keyLength: 32,
+      iv: iv,
+      ivLength: 12,
+      aad: aad,
+      ciphertextAndTag: ciphertextAndTag,
+    );
+  }
+
+  // --------------------------------------------------------------------
+  // Loader
+  // --------------------------------------------------------------------
+
+  /// Opens the shim at the documented location. Resolution order (hard,
+  /// no probing beyond this): `native/libtp_sshd_crypto.so` found by
+  /// walking up from the current directory and from the running script's
+  /// directory (when [Platform.script] is a real file URL — `dart run`
+  /// resolves the package root that way; under `dart test` the script URL
+  /// is compiled kernel in a temp directory, so the working-directory walk
+  /// is what finds the library).
+  ///
+  /// Assumption: tests and tools run from a directory at or below the
+  /// dartssh2 package root (the fork's own `dart test` gate always runs
+  /// from `client/packages/dartssh2`).
+  static DynamicLibrary _open() {
+    final searched = <String>[];
+    for (final root in _searchRoots()) {
+      var dir = root;
+      while (true) {
+        final candidate = dir.uri.resolve(_libraryPath).toFilePath();
+        searched.add(candidate);
+        if (File(candidate).existsSync()) {
+          try {
+            return DynamicLibrary.open(candidate);
+          } on Object catch (error) {
+            throw StateError(
+                'Failed to open $_libraryPath at $candidate: $error. '
+                'If the shim is stale, rebuild it with: $_buildCommand');
+          }
+        }
+        if (dir.parent.path == dir.path) break;
+        dir = dir.parent;
+      }
+    }
+    throw StateError(
+        '$_libraryPath not found (hard dependency, no fallback). '
+        'Searched: ${searched.join(', ')}. '
+        'Build it with: $_buildCommand');
+  }
+
+  static List<Directory> _searchRoots() {
+    final roots = <Directory>[Directory.current];
+    final script = Platform.script;
+    if (script.isScheme('file')) {
+      final scriptDirectory = File.fromUri(script).parent;
+      if (!roots.contains(scriptDirectory)) {
+        roots.add(scriptDirectory);
+      }
+    }
+    return roots;
+  }
+
+  // --------------------------------------------------------------------
+  // Buffer plumbing
+  // --------------------------------------------------------------------
+
+  static Uint8List _seal({
+    required String algorithm,
+    required int Function(Pointer<Uint8>, Pointer<Uint8>, Pointer<Uint8>, int,
+            Pointer<Uint8>, int, Pointer<Uint8>)
+        seal,
+    required Uint8List key,
+    required int keyLength,
+    required Uint8List iv,
+    required int ivLength,
+    required Uint8List aad,
+    required Uint8List plaintext,
+  }) {
+    _requireLength(key, keyLength, 'key', algorithm);
+    _requireLength(iv, ivLength, 'iv', algorithm);
+    final outputLength = plaintext.length + 16;
+    final keyPointer = _dup(key);
+    final ivPointer = _dup(iv);
+    final aadPointer = _dup(aad);
+    final plaintextPointer = _dup(plaintext);
+    final output = malloc<Uint8>(outputLength);
+    try {
+      final rv = seal(keyPointer, ivPointer, aadPointer, aad.length,
+          plaintextPointer, plaintext.length, output);
+      if (rv != 0) {
+        throw StateError(
+            '$algorithm: native seal failed (return code $rv)');
+      }
+      return Uint8List.fromList(output.asTypedList(outputLength));
+    } finally {
+      malloc
+        ..free(keyPointer)
+        ..free(ivPointer)
+        ..free(aadPointer)
+        ..free(plaintextPointer)
+        ..free(output);
+    }
+  }
+
+  static Uint8List _unseal({
+    required String algorithm,
+    required int Function(Pointer<Uint8>, Pointer<Uint8>, Pointer<Uint8>, int,
+            Pointer<Uint8>, int, Pointer<Uint8>, Pointer<UintPtr>)
+        unseal,
+    required Uint8List key,
+    required int keyLength,
+    required Uint8List iv,
+    required int ivLength,
+    required Uint8List aad,
+    required Uint8List ciphertextAndTag,
+  }) {
+    _requireLength(key, keyLength, 'key', algorithm);
+    _requireLength(iv, ivLength, 'iv', algorithm);
+    if (ciphertextAndTag.length < 16) {
+      throw ArgumentError.value(ciphertextAndTag.length,
+          'ciphertextAndTag.length',
+          '$algorithm: input must be at least 16 bytes (the tag alone)');
+    }
+    final outputLength = ciphertextAndTag.length - 16;
+    final keyPointer = _dup(key);
+    final ivPointer = _dup(iv);
+    final aadPointer = _dup(aad);
+    final ciphertextPointer = _dup(ciphertextAndTag);
+    // The shim rejects a NULL output pointer even when the plaintext is
+    // empty, so always allocate at least one byte.
+    final output = malloc<Uint8>(outputLength == 0 ? 1 : outputLength);
+    final outputLengthOut = malloc<UintPtr>();
+    try {
+      final rv = unseal(keyPointer, ivPointer, aadPointer, aad.length,
+          ciphertextPointer, ciphertextAndTag.length, output, outputLengthOut);
+      if (rv != 0) {
+        // The shim returns -1 only on tag mismatch / verification failure.
+        throw ArgumentError('$algorithm authentication failed');
+      }
+      final actualLength = outputLengthOut.value;
+      if (actualLength != outputLength) {
+        throw StateError('$algorithm: native open returned length '
+            '$actualLength, expected $outputLength');
+      }
+      if (outputLength == 0) return Uint8List(0);
+      return Uint8List.fromList(output.asTypedList(outputLength));
+    } finally {
+      malloc
+        ..free(keyPointer)
+        ..free(ivPointer)
+        ..free(aadPointer)
+        ..free(ciphertextPointer)
+        ..free(output)
+        ..free(outputLengthOut);
+    }
+  }
+
+  /// Copies [bytes] to the native heap. Empty inputs map to `nullptr` with
+  /// a zero length, matching the shim's buffer contract.
+  static Pointer<Uint8> _dup(Uint8List bytes) {
+    if (bytes.isEmpty) return nullptr;
+    final pointer = malloc<Uint8>(bytes.length);
+    pointer.asTypedList(bytes.length).setAll(0, bytes);
+    return pointer;
+  }
+
+  static void _requireLength(
+      Uint8List bytes, int expected, String name, String algorithm) {
+    if (bytes.length != expected) {
+      throw ArgumentError.value(bytes.length, '$name.length',
+          '$algorithm requires $name to be exactly $expected bytes');
+    }
+  }
+}

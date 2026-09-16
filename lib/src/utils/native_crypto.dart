@@ -12,7 +12,7 @@ import 'package:ffi/ffi.dart';
 /// final, and the first use throws a descriptive [StateError] naming every
 /// path searched and the `native/build.sh` remedy when it cannot be opened.
 /// There is no pure-Dart fallback and no probing beyond the documented
-/// resolution order (see [_resolveLibraryPath]).
+/// resolution order (see [_open]).
 ///
 /// Auth-failure contract: the C functions return -1 on tag mismatch and this
 /// class maps that to [ArgumentError] (per the plan's loader contract).
@@ -332,20 +332,27 @@ class NativeCrypto {
   /// no probing beyond this):
   /// 1. `native/libtp_sshd_crypto.so` found by walking up from the current
   ///    directory and from the running script's directory (when
-  ///    [Platform.script] is a real file URL — `dart run` resolves the
-  ///    package root that way; under `dart test` the script URL is compiled
-  ///    kernel in a temp directory, so the working-directory walk is what
-  ///    finds the library).
-  /// 2. The dartssh2 package root recorded in the package config, if any.
-  ///    This serves test suites of *other* packages that depend on dartssh2
-  ///    (e.g. tp_sshd's `dart test`): the shim lives inside the dartssh2
-  ///    package directory, which no upward walk from a sibling package can
-  ///    reach.
+  ///    [Platform.script] is a real file URL; under `dart test` the script
+  ///    URL is compiled kernel in a temp directory, so the working-directory
+  ///    walk is what finds the library).
+  /// 2. Along the same walk, every `.dart_tool/package_config.json` names
+  ///    the dartssh2 package root: the shim inside it is a candidate. This
+  ///    serves `dart run` of entrypoints in *other* packages that depend on
+  ///    dartssh2 (e.g. tp_sshd's `dart run example/demo_sshd.dart`) —
+  ///    `dart run` does NOT set [Platform.packageConfig], but the config it
+  ///    resolved sits in the `.dart_tool` directory of that package.
+  /// 3. The dartssh2 package root recorded in [Platform.packageConfig]
+  ///    (what `dart test` and `dart --packages` set). This serves test
+  ///    suites of dependent packages (e.g. tp_sshd's `dart test`).
+  ///
+  /// The shim lives inside the dartssh2 package directory, which no upward
+  /// path walk from a sibling package can reach — hence the package-config
+  /// strategies on top of the walk.
   ///
   /// Assumption: direct runs of this package's own tests and tools start
   /// from a directory at or below the dartssh2 package root (the fork's own
   /// `dart test` gate always runs from `client/packages/dartssh2`), and
-  /// dependent packages run through their own package config.
+  /// dependent packages resolve through their own package config.
   static DynamicLibrary _open() {
     final searched = <String>[];
     for (final candidate in _candidatePaths()) {
@@ -371,6 +378,7 @@ class NativeCrypto {
       var dir = root;
       while (true) {
         yield dir.uri.resolve(_libraryPath).toFilePath();
+        yield* _dartssh2ShimFromPackageConfigAt(dir);
         if (dir.parent.path == dir.path) break;
         dir = dir.parent;
       }
@@ -378,15 +386,33 @@ class NativeCrypto {
     yield* _packageConfigCandidates();
   }
 
+  /// The shim path inside the dartssh2 package named by the
+  /// `.dart_tool/package_config.json` of [packageDirectory], if such a
+  /// config exists there and lists dartssh2.
+  static Iterable<String> _dartssh2ShimFromPackageConfigAt(
+      Directory packageDirectory) sync* {
+    final configUri =
+        packageDirectory.uri.resolve('.dart_tool/package_config.json');
+    yield* _dartssh2ShimFromConfig(configUri);
+  }
+
   /// The shim path inside the dartssh2 package this isolate resolved
   /// `package:dartssh2/...` imports from, if a package config says.
   static Iterable<String> _packageConfigCandidates() sync* {
     // Platform.packageConfig is the --packages path the VM was started with
-    // (dart run / dart test always set it); it is null in AOT snapshots,
-    // where the path walk above is the resolution strategy.
+    // (dart test / dart --packages set it; dart run does not); it is null
+    // in AOT snapshots and dart-run isolates, where the strategies above
+    // are the resolution path.
     final configPath = Platform.packageConfig;
     if (configPath == null) return;
-    final configUri = Uri.parse(configPath);
+    yield* _dartssh2ShimFromConfig(Uri.parse(configPath));
+  }
+
+  /// Resolves the dartssh2 package root out of the package config at
+  /// [configUri] and yields the shim path inside it. A missing, unreadable,
+  /// or malformed config yields nothing — it only removes this resolution
+  /// strategy, the path walks are unchanged.
+  static Iterable<String> _dartssh2ShimFromConfig(Uri configUri) sync* {
     try {
       final configFile = File.fromUri(configUri);
       if (!configFile.existsSync()) return;

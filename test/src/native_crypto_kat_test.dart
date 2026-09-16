@@ -372,7 +372,8 @@ void main() {
     // IV, AAD, and plaintext, half-length key). Cross-checked
     // byte-for-byte against OpenSSL's own crypto/evp/evptests.txt entry for
     // this vector.
-    final key = Uint8List.fromList(hex.decode('feffe9928665731c6d6a8f9467308308'));
+    final key =
+        Uint8List.fromList(hex.decode('feffe9928665731c6d6a8f9467308308'));
     final iv = Uint8List.fromList(hex.decode('cafebabefacedbaddecaf888'));
     final aad = Uint8List.fromList(
         hex.decode('feedfacedeadbeeffeedfacedeadbeefabaddad2'));

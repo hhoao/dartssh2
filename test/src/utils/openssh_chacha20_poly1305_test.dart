@@ -1,11 +1,8 @@
-// PointyCastle's Poly1305 implementation calls into code gated by
-// `PlatformWeb.assertFullWidthInteger`, which throws `UnsupportedError`
-// ("full width integer not supported on this platform") on every call when
-// compiled to JavaScript. That's a pre-existing PointyCastle limitation
-// unrelated to the 64-bit ByteData accessor fix this file's nonce test
-// exercises (see utils/int.dart), so this suite stays VM-only; the AEAD
-// coverage for the web CI job comes from AES-GCM instead (which PointyCastle
-// does support on the web), in ssh_transport_aead_web_test.dart.
+// The cipher is FFI-backed (NativeCrypto → native/libtp_sshd_crypto.so), and
+// dart:ffi is VM-only — so this suite is @TestOn('vm'). (It was already
+// VM-only before the FFI swap: PointyCastle's Poly1305 is not
+// web-compatible. The AEAD coverage for the web CI job comes from AES-GCM
+// instead, in ssh_transport_aead_web_test.dart.)
 @TestOn('vm')
 library;
 

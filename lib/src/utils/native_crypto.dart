@@ -4,9 +4,11 @@ import 'dart:io';
 import 'dart:typed_data';
 
 import 'package:ffi/ffi.dart';
+import 'package:meta/meta.dart';
 
 /// Hard loader + bindings for the tp_sshd_crypto shim
-/// (native/tp_sshd_crypto.c, built by native/build.sh).
+/// (native/tp_sshd_crypto.c, built locally by native/build.sh and for
+/// distribution by the native/ci-build-all.sh matrix).
 ///
 /// The library is a hard dependency: opening it is a late-bound static
 /// final, and the first use throws a descriptive [StateError] naming every
@@ -29,7 +31,15 @@ import 'package:ffi/ffi.dart';
 class NativeCrypto {
   NativeCrypto._();
 
-  static const String _libraryPath = 'native/libtp_sshd_crypto.so';
+  /// The shim path of the local build (`native/build.sh`) relative to a
+  /// search root: the first candidate in the resolution order.
+  static final String _libraryPath =
+      'native/${_libraryFileName(Platform.operatingSystem)}';
+
+  /// The shim path of the shipped prebuilt for this host relative to a
+  /// dartssh2 package root, or null when this host ABI has no prebuilt lane.
+  static final String? _prebuiltPath =
+      prebuiltLibraryRelativePath(Platform.operatingSystem, Abi.current());
 
   /// The remedy carried by the load-failure [StateError].
   static const String _buildCommand =
@@ -330,18 +340,25 @@ class NativeCrypto {
 
   /// Opens the shim at the documented location. Resolution order (hard,
   /// no probing beyond this):
-  /// 1. `native/libtp_sshd_crypto.so` found by walking up from the current
-  ///    directory and from the running script's directory (when
-  ///    [Platform.script] is a real file URL; under `dart test` the script
-  ///    URL is compiled kernel in a temp directory, so the working-directory
-  ///    walk is what finds the library).
-  /// 2. Along the same walk, every `.dart_tool/package_config.json` names
+  /// 1. `native/<shim file>` — the `native/build.sh` output — found by
+  ///    walking up from the current directory and from the running script's
+  ///    directory (when [Platform.script] is a real file URL; under
+  ///    `dart test` the script URL is compiled kernel in a temp directory,
+  ///    so the working-directory walk is what finds the library).
+  /// 2. `native/prebuilt/<platform>/<arch>/<shim file>` — the shipped
+  ///    prebuilt, the distribution layout (produced by
+  ///    native/ci-build-all.sh, committed per native/prebuilt/README.md) —
+  ///    in the same walk, right after the local build of that directory, so
+  ///    a freshly built shim always wins over a stale prebuilt. Null on
+  ///    platforms with no prebuilt lane (see
+  ///    [prebuiltLibraryRelativePath]).
+  /// 3. Along the same walk, every `.dart_tool/package_config.json` names
   ///    the dartssh2 package root: the shim inside it is a candidate. This
   ///    serves `dart run` of entrypoints in *other* packages that depend on
   ///    dartssh2 (e.g. tp_sshd's `dart run example/demo_sshd.dart`) —
   ///    `dart run` does NOT set [Platform.packageConfig], but the config it
   ///    resolved sits in the `.dart_tool` directory of that package.
-  /// 3. The dartssh2 package root recorded in [Platform.packageConfig]
+  /// 4. The dartssh2 package root recorded in [Platform.packageConfig]
   ///    (what `dart test` and `dart --packages` set). This serves test
   ///    suites of dependent packages (e.g. tp_sshd's `dart test`).
   ///
@@ -377,13 +394,74 @@ class NativeCrypto {
     for (final root in _searchRoots()) {
       var dir = root;
       while (true) {
-        yield dir.uri.resolve(_libraryPath).toFilePath();
+        yield* _shimPathsInDirectory(dir.uri);
         yield* _dartssh2ShimFromPackageConfigAt(dir);
         if (dir.parent.path == dir.path) break;
         dir = dir.parent;
       }
     }
     yield* _packageConfigCandidates();
+  }
+
+  /// The candidate paths the loader searches, in resolution order, for this
+  /// host. Exposed so the resolution order (the local `native/build.sh`
+  /// output first, the shipped prebuilt directly after it) is pinned by
+  /// test/src/native_crypto_loader_test.dart without filesystem setup.
+  @visibleForTesting
+  static List<String> candidatePathsForTesting() => _candidatePaths().toList();
+
+  /// The shim candidates inside [directoryUri], in order: the local build
+  /// output, then the shipped prebuilt.
+  static Iterable<String> _shimPathsInDirectory(Uri directoryUri) sync* {
+    yield directoryUri.resolve(_libraryPath).toFilePath();
+    final prebuilt = _prebuiltPath;
+    if (prebuilt != null) {
+      yield directoryUri.resolve(prebuilt).toFilePath();
+    }
+  }
+
+  /// The prebuilt path (`native/prebuilt/<lane>/<shim file>`) for
+  /// [operatingSystem] (a [Platform.operatingSystem] value) and [abi],
+  /// relative to a dartssh2 package root, or null when the prebuild matrix
+  /// (native/ci-build-all.sh) has no lane for that pair.
+  ///
+  /// The lane names the directory the matrix writes into, so they must stay
+  /// in sync with native/ci-build-all.sh and native/prebuilt/README.md.
+  /// Android and iOS are deliberately absent: on device the shim has to come
+  /// out of the app bundle (jniLibs / Frameworks) and be loaded by soname,
+  /// which this directory walk cannot reach. Bundling it there is packaging
+  /// work that is not wired yet, so those lanes are build-only for now.
+  @visibleForTesting
+  static String? prebuiltLibraryRelativePath(String operatingSystem, Abi abi) {
+    final lane = _prebuiltLane(operatingSystem, abi);
+    if (lane == null) return null;
+    return 'native/prebuilt/$lane/${_libraryFileName(operatingSystem)}';
+  }
+
+  /// The prebuild matrix lane (`<platform>/<arch>`) for [operatingSystem]
+  /// and [abi], or null when the matrix builds nothing for that pair.
+  static String? _prebuiltLane(String operatingSystem, Abi abi) {
+    if (operatingSystem == 'macos') {
+      // One universal binary covers both macOS architectures.
+      return 'macos/universal';
+    }
+    if (operatingSystem == 'windows') {
+      return abi == Abi.windowsX64 ? 'windows/x64' : null;
+    }
+    if (operatingSystem == 'linux') {
+      if (abi == Abi.linuxX64) return 'linux/x64';
+      if (abi == Abi.linuxArm64) return 'linux/arm64';
+    }
+    return null;
+  }
+
+  /// The shim's file name on [operatingSystem] (a
+  /// [Platform.operatingSystem] value), which is also the name
+  /// native/build.sh and the prebuild matrix give the artifact there.
+  static String _libraryFileName(String operatingSystem) {
+    if (operatingSystem == 'macos') return 'libtp_sshd_crypto.dylib';
+    if (operatingSystem == 'windows') return 'tp_sshd_crypto.dll';
+    return 'libtp_sshd_crypto.so';
   }
 
   /// The shim path inside the dartssh2 package named by the
@@ -409,9 +487,10 @@ class NativeCrypto {
   }
 
   /// Resolves the dartssh2 package root out of the package config at
-  /// [configUri] and yields the shim path inside it. A missing, unreadable,
-  /// or malformed config yields nothing — it only removes this resolution
-  /// strategy, the path walks are unchanged.
+  /// [configUri] and yields the shim candidates inside it (the local build
+  /// output, then the prebuilt). A missing, unreadable, or malformed config
+  /// yields nothing — it only removes this resolution strategy, the path
+  /// walks are unchanged.
   static Iterable<String> _dartssh2ShimFromConfig(Uri configUri) sync* {
     try {
       final configFile = File.fromUri(configUri);
@@ -431,7 +510,7 @@ class NativeCrypto {
           if (!root.path.endsWith('/')) {
             root = root.replace(path: '${root.path}/');
           }
-          yield root.resolve(_libraryPath).toFilePath();
+          yield* _shimPathsInDirectory(root);
           return;
         }
       }

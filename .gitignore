@@ -20,7 +20,15 @@ doc/api/
 coverage
 
 # Locally built native shim artifacts (output of native/build.sh and the
-# native/selftest.c compile; the sources ARE committed)
+# native/selftest.c compile; the sources ARE committed). One name per
+# platform, the same names native/prebuilt/ installs, so a per-lane build
+# never shows up as an untracked file.
 native/libtp_sshd_crypto.so
+native/libtp_sshd_crypto.dylib
+native/tp_sshd_crypto.dll
 native/selftest
+native/selftest.exe
 native/gcm_diff
+
+# native/prebuilt/** is committed on purpose (the shipped artifacts, see
+# native/prebuilt/README.md) — do not add a blanket native/ rule here.

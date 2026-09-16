@@ -35,6 +35,19 @@ jobs:
       - name: Install dependencies
         run: dart pub get
 
+      # The SSH packet ciphers (chacha20-poly1305, AES-128/256-GCM) go through
+      # native/libtp_sshd_crypto.so — a hard FFI dependency with no pure-Dart
+      # fallback (lib/src/utils/native_crypto.dart). Every test that opens a
+      # connection needs it, and so does the integration suite below. The
+      # matrix lane also runs the C known-answer selftest against the artifact
+      # it installs, so a broken shim fails here rather than inside a test.
+      # libssl-dev is the only external requirement (the runner image ships
+      # it; the install keeps this correct if that ever changes).
+      - name: Build the native crypto shim
+        run: |
+          sudo apt-get install -y libssl-dev
+          ./native/ci-build-all.sh linux-x64
+
       # Uncomment this step to verify the use of 'dart format' on each commit.
       - name: Verify formatting
         run: dart format --output=none --set-exit-if-changed .
@@ -77,6 +90,62 @@ jobs:
           name: codecov-umbrella # optional
           token: ${{ secrets.CODECOV_TOKEN }} # required
           verbose: true # optional (default = false)
+
+  # Prebuilt shims for the distribution platforms (native/prebuilt/ is
+  # committed — see native/prebuilt/README.md). Each lane runs on a runner
+  # that can build it, validates the artifact (the C known-answer selftest
+  # where the runner can execute it, else size + file(1) format + exported
+  # symbol checks — native/ci-build-all.sh does all of that), and uploads the
+  # tree so a maintainer can commit it.
+  #
+  # Only the lanes whose toolchain needs nothing beyond the runner's own
+  # compiler are wired here. The windows and android lanes also need an
+  # OpenSSL for the target (vcpkg's x64-mingw-static triplet; an OpenSSL
+  # built with the NDK for android) — native/ci-build-all.sh's header has the
+  # exact recipes, and those lanes are produced on demand rather than on
+  # every build until the app packaging flow consumes them.
+  prebuild:
+    name: prebuild ${{ matrix.lane }}
+    runs-on: ${{ matrix.os }}
+
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            lane: linux-x64
+          - os: ubuntu-24.04-arm
+            lane: linux-arm64
+          - os: macos-latest
+            lane: macos-universal
+
+    steps:
+      - uses: actions/checkout@v7
+
+      # OpenSSL dev headers (the shim links libcrypto). The macOS runner uses
+      # the SDK's LibreSSL, whose EVP API covers everything the shim uses.
+      - name: Install OpenSSL dev headers
+        if: runner.os == 'Linux'
+        run: sudo apt-get install -y libssl-dev
+
+      - name: Build and validate the lane
+        run: bash native/ci-build-all.sh ${{ matrix.lane }}
+
+      - name: Summarize the artifact
+        run: |
+          find native/prebuilt -type f ! -name README.md | sort | while read -r file; do
+            if command -v sha256sum >/dev/null 2>&1; then
+              sha256sum "$file"
+            else
+              shasum -a 256 "$file"
+            fi
+          done
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: prebuilt-${{ matrix.lane }}
+          path: native/prebuilt/
+          if-no-files-found: error
 
   # README.md documents web as a supported platform, but nothing compiled the
   # test suite to JavaScript: ByteData.getUint64/setUint64, used throughout

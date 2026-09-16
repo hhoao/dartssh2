@@ -287,6 +287,45 @@ void main() {
       expect(opened, plaintext);
     });
 
+    // The pre-FFI _processAead (ssh_transport.dart) was exactly this
+    // pointycastle expression with the nonce built by _nonceForSequence:
+    // these mirrors pin the transport swap's equivalence without touching
+    // the private method, and pin the failure shape the swap's error
+    // mapping has to preserve.
+    test('matches the pointycastle GCMBlockCipher on the same vector', () {
+      Uint8List referenceProcess(bool forEncryption, Uint8List input) {
+        final cipher = GCMBlockCipher(AESEngine());
+        cipher.init(
+          forEncryption,
+          AEADParameters(KeyParameter(key), 128, iv, aad),
+        );
+        return cipher.process(input);
+      }
+
+      final sealed = NativeCrypto.aesGcmSeal(key, iv, aad, plaintext);
+      expect(sealed, referenceProcess(true, plaintext));
+      expect(
+        NativeCrypto.aesGcmOpen(key, iv, aad, sealed),
+        referenceProcess(false, sealed),
+      );
+    });
+
+    test(
+        'pointycastle GCMBlockCipher throws InvalidCipherTextException on '
+        'tamper', () {
+      final sealed = NativeCrypto.aesGcmSeal(key, iv, aad, plaintext);
+      sealed[sealed.length - 1] ^= 0x01;
+      final cipher = GCMBlockCipher(AESEngine());
+      cipher.init(
+        false,
+        AEADParameters(KeyParameter(key), 128, iv, aad),
+      );
+      expect(
+        () => cipher.process(sealed),
+        throwsA(isA<InvalidCipherTextException>()),
+      );
+    });
+
     test('throws ArgumentError when the tag does not verify', () {
       final sealed = NativeCrypto.aesGcmSeal(key, iv, aad, plaintext);
       sealed[sealed.length - 1] ^= 0x01;

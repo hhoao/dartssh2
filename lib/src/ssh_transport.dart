@@ -23,6 +23,7 @@ import 'package:dartssh2/src/ssh_packet.dart';
 import 'package:dartssh2/src/utils/int.dart';
 import 'package:dartssh2/src/hostkey/hostkey_ed25519.dart';
 import 'package:dartssh2/src/utils/list.dart';
+import 'package:dartssh2/src/utils/native_crypto.dart';
 import 'package:dartssh2/src/utils/openssh_chacha20_poly1305.dart';
 import 'package:dartssh2/src/message/msg_ext_info.dart';
 import 'package:dartssh2/src/message/msg_kex.dart';
@@ -603,6 +604,13 @@ class SSHTransport {
   }
 
   /// Encrypts or decrypts [input] using the AES-GCM AEAD block cipher.
+  ///
+  /// AES-256-GCM (32-byte key) is delegated to the libcrypto shim loaded by
+  /// [NativeCrypto] (native/tp_sshd_crypto.c via FFI). The SSH nonce
+  /// `iv || sequence` is still built by [_nonceForSequence], and the shim's
+  /// appended 16-byte tag matches the 128-bit tag of the pointycastle path
+  /// (`AEADParameters(..., 128, ...)`). AES-128-GCM (16-byte key) has no shim
+  /// entry and keeps the pointycastle expression.
   Uint8List _processAead({
     required Uint8List key,
     required Uint8List iv,
@@ -611,8 +619,24 @@ class SSHTransport {
     required Uint8List input,
     required bool forEncryption,
   }) {
-    final cipher = GCMBlockCipher(AESEngine());
     final nonce = _nonceForSequence(iv, sequence);
+    if (key.length != 16) {
+      if (forEncryption) {
+        return NativeCrypto.aesGcmSeal(key, nonce, aad, input);
+      }
+      try {
+        return NativeCrypto.aesGcmOpen(key, nonce, aad, input);
+      } on ArgumentError {
+        // pointycastle's GCMBlockCipher.process threw
+        // InvalidCipherTextException on tag mismatch, and
+        // _consumeAeadPacket catches that type — keep the
+        // transport-visible contract. (The shim only returns -1 on tag
+        // mismatch; structural throws are unreachable here because the
+        // key/iv/aad shapes are fixed by the negotiated cipher type.)
+        throw InvalidCipherTextException('AES-GCM authentication failed');
+      }
+    }
+    final cipher = GCMBlockCipher(AESEngine());
     cipher.init(
       forEncryption,
       AEADParameters(KeyParameter(key), 128, nonce, aad),

@@ -1,9 +1,10 @@
 // Known-answer tests for the FFI bindings to the tp_sshd_crypto shim
 // (native/tp_sshd_crypto.c, built by native/build.sh).
 //
-// dart:ffi is VM-only, so this suite stays off the web CI job; the web
-// coverage for the AEAD ciphers keeps running the pure-Dart path (see
-// ssh_transport_aead_web_test.dart).
+// dart:ffi is VM-only, so this suite stays off the web CI job. The AEAD
+// cipher paths are FFI-only (no pure-Dart fallback remains);
+// ssh_transport_aead_web_test.dart covers only the JS-safety of the AEAD
+// nonce arithmetic that the VM path still uses.
 //
 // Vectors (sources cited at each site):
 //   - RFC 8439 section 2.8.2 AEAD_CHACHA20_POLY1305
@@ -14,6 +15,8 @@
 //     from the pre-FFI pure-Dart implementation — the byte-identical
 //     equivalence oracle for the FFI swap
 //   - McGrew-Viega GCM test case 16 (AES-256; NIST SP 800-38D / GCM spec)
+//   - McGrew-Viega GCM test case 4 (AES-128; the 20-byte-AAD counterpart
+//     of case 16)
 @TestOn('vm')
 library;
 
@@ -360,6 +363,85 @@ void main() {
       final noPlaintext = NativeCrypto.aesGcmSeal(key, iv, aad, Uint8List(0));
       expect(noPlaintext.length, 16);
       expect(NativeCrypto.aesGcmOpen(key, iv, aad, noPlaintext), isEmpty);
+    });
+  });
+
+  group('aesGcm128Seal/aesGcm128Open', () {
+    // McGrew-Viega GCM test case 4 (AES-128, 20-byte AAD, 60-byte
+    // plaintext): the AES-128 counterpart of the case-16 vector above (same
+    // IV, AAD, and plaintext, half-length key). Cross-checked
+    // byte-for-byte against OpenSSL's own crypto/evp/evptests.txt entry for
+    // this vector.
+    final key = Uint8List.fromList(hex.decode('feffe9928665731c6d6a8f9467308308'));
+    final iv = Uint8List.fromList(hex.decode('cafebabefacedbaddecaf888'));
+    final aad = Uint8List.fromList(
+        hex.decode('feedfacedeadbeeffeedfacedeadbeefabaddad2'));
+    final plaintext =
+        Uint8List.fromList(hex.decode('d9313225f88406e5a55909c5aff5269a'
+            '86a7a9531534f7da2e4c303d8a318a72'
+            '1c3c0c95956809532fcf0e2449a6b525'
+            'b16aedf5aa0de657ba637b39'));
+    final expectedCiphertext = hex.decode('42831ec2217774244b7221b784d0d49c'
+        'e3aa212f2c02a4e035c17e2329aca12e'
+        '21d514b25466931c7d8f6a5aac84aa05'
+        '1ba30b396a0aac973d58e091');
+    final expectedTag =
+        Uint8List.fromList(hex.decode('5bc94fbc3221a5db94fae95ae7121a47'));
+
+    test('McGrew-Viega GCM test case 4 (AES-128)', () {
+      final sealed = NativeCrypto.aesGcm128Seal(key, iv, aad, plaintext);
+      expect(sealed.length, plaintext.length + 16);
+      expect(sealed.sublist(0, 60), expectedCiphertext);
+      expect(sealed.sublist(60), expectedTag);
+      final opened = NativeCrypto.aesGcm128Open(key, iv, aad, sealed);
+      expect(opened, plaintext);
+    });
+
+    // The pre-FFI _processAead (ssh_transport.dart) dispatched aes128gcm to
+    // exactly this pointycastle expression with the nonce built by
+    // _nonceForSequence: this mirror pins the transport swap's equivalence.
+    test('matches the pointycastle GCMBlockCipher on the same vector', () {
+      Uint8List referenceProcess(bool forEncryption, Uint8List input) {
+        final cipher = GCMBlockCipher(AESEngine());
+        cipher.init(
+          forEncryption,
+          AEADParameters(KeyParameter(key), 128, iv, aad),
+        );
+        return cipher.process(input);
+      }
+
+      final sealed = NativeCrypto.aesGcm128Seal(key, iv, aad, plaintext);
+      expect(sealed, referenceProcess(true, plaintext));
+      expect(
+        NativeCrypto.aesGcm128Open(key, iv, aad, sealed),
+        referenceProcess(false, sealed),
+      );
+    });
+
+    test('throws ArgumentError when the tag does not verify', () {
+      final sealed = NativeCrypto.aesGcm128Seal(key, iv, aad, plaintext);
+      sealed[sealed.length - 1] ^= 0x01;
+      expect(
+        () => NativeCrypto.aesGcm128Open(key, iv, aad, sealed),
+        throwsArgumentError,
+      );
+    });
+
+    test('throws ArgumentError when the ciphertext is tampered', () {
+      final sealed = NativeCrypto.aesGcm128Seal(key, iv, aad, plaintext);
+      sealed[10] ^= 0x01;
+      expect(
+        () => NativeCrypto.aesGcm128Open(key, iv, aad, sealed),
+        throwsArgumentError,
+      );
+    });
+
+    test('rejects a key of the wrong length', () {
+      final tooLong = Uint8List(32);
+      expect(
+        () => NativeCrypto.aesGcm128Seal(tooLong, iv, aad, plaintext),
+        throwsArgumentError,
+      );
     });
   });
 }

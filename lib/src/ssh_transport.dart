@@ -30,7 +30,9 @@ import 'package:dartssh2/src/message/msg_kex.dart';
 import 'package:dartssh2/src/message/msg_kex_dh.dart';
 import 'package:dartssh2/src/message/msg_kex_ecdh.dart';
 import 'package:dartssh2/src/ssh_message.dart';
-import 'package:pointycastle/export.dart';
+import 'package:pointycastle/api.dart'
+    show BlockCipher, InvalidCipherTextException, Mac;
+import 'package:pointycastle/digests/sha256.dart';
 
 import '../dartssh2.dart';
 
@@ -603,14 +605,13 @@ class SSHTransport {
     return paddingLength < 4 ? paddingLength + align : paddingLength;
   }
 
-  /// Encrypts or decrypts [input] using the AES-GCM AEAD block cipher.
-  ///
-  /// AES-256-GCM (32-byte key) is delegated to the libcrypto shim loaded by
-  /// [NativeCrypto] (native/tp_sshd_crypto.c via FFI). The SSH nonce
-  /// `iv || sequence` is still built by [_nonceForSequence], and the shim's
-  /// appended 16-byte tag matches the 128-bit tag of the pointycastle path
-  /// (`AEADParameters(..., 128, ...)`). AES-128-GCM (16-byte key) has no shim
-  /// entry and keeps the pointycastle expression.
+  /// Encrypts or decrypts [input] using the AES-GCM AEAD block cipher, via
+  /// the libcrypto shim loaded by [NativeCrypto] (native/tp_sshd_crypto.c
+  /// through FFI): AES-128-GCM (16-byte key) and AES-256-GCM (32-byte key)
+  /// alike. The SSH nonce `iv || sequence` is still built by
+  /// [_nonceForSequence]; the shim's appended 16-byte tag matches the
+  /// 128-bit tag of the former pointycastle path
+  /// (`AEADParameters(..., 128, ...)`).
   Uint8List _processAead({
     required Uint8List key,
     required Uint8List iv,
@@ -620,28 +621,25 @@ class SSHTransport {
     required bool forEncryption,
   }) {
     final nonce = _nonceForSequence(iv, sequence);
-    if (key.length != 16) {
-      if (forEncryption) {
-        return NativeCrypto.aesGcmSeal(key, nonce, aad, input);
-      }
-      try {
-        return NativeCrypto.aesGcmOpen(key, nonce, aad, input);
-      } on ArgumentError {
-        // pointycastle's GCMBlockCipher.process threw
-        // InvalidCipherTextException on tag mismatch, and
-        // _consumeAeadPacket catches that type — keep the
-        // transport-visible contract. (The shim only returns -1 on tag
-        // mismatch; structural throws are unreachable here because the
-        // key/iv/aad shapes are fixed by the negotiated cipher type.)
-        throw InvalidCipherTextException('AES-GCM authentication failed');
-      }
+    final is128 = key.length == 16;
+    if (forEncryption) {
+      return is128
+          ? NativeCrypto.aesGcm128Seal(key, nonce, aad, input)
+          : NativeCrypto.aesGcmSeal(key, nonce, aad, input);
     }
-    final cipher = GCMBlockCipher(AESEngine());
-    cipher.init(
-      forEncryption,
-      AEADParameters(KeyParameter(key), 128, nonce, aad),
-    );
-    return cipher.process(input);
+    try {
+      return is128
+          ? NativeCrypto.aesGcm128Open(key, nonce, aad, input)
+          : NativeCrypto.aesGcmOpen(key, nonce, aad, input);
+    } on ArgumentError {
+      // pointycastle's GCMBlockCipher.process threw
+      // InvalidCipherTextException on tag mismatch, and
+      // _consumeAeadPacket catches that type — keep the
+      // transport-visible contract. (The shim only returns -1 on tag
+      // mismatch; structural throws are unreachable here because the
+      // key/iv/aad shapes are fixed by the negotiated cipher type.)
+      throw InvalidCipherTextException('AES-GCM authentication failed');
+    }
   }
 
   /// Generates the AEAD nonce for a given [iv] and packet [sequence] number.

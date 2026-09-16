@@ -16,12 +16,11 @@ import 'package:ffi/ffi.dart';
 ///
 /// Auth-failure contract: the C functions return -1 on tag mismatch and this
 /// class maps that to [ArgumentError] (per the plan's loader contract).
-/// NOTE for the cipher swap (plan tasks 3-4): the pure-Dart path throws
-/// pointycastle's `InvalidCipherTextException` on auth failure today
-/// (`GCMBlockCipher.validateMac` for AES-GCM, and
-/// `OpenSSHChaCha20Poly1305.decryptPacket` for chacha20-poly1305), so the
-/// transport layer must map or catch BOTH exception types when switching to
-/// these bindings — this class will not change its type.
+/// The transport layer maps that to pointycastle's
+/// `InvalidCipherTextException` where the historical contract requires it
+/// (`SSHTransport._processAead` and
+/// `OpenSSHChaCha20Poly1305.decryptPacket`); there is no pure-Dart cipher
+/// path anymore to produce it directly.
 ///
 /// The buffer contract mirrors native/tp_sshd_crypto.h: the shim never
 /// allocates, output buffers are caller-owned, tags are appended on seal and
@@ -142,11 +141,52 @@ class NativeCrypto {
               Pointer<Uint8>,
               Pointer<UintPtr>)>('tp_aes256gcm_open');
 
+  // int tp_aes128gcm_seal(
+  //     const uint8_t key[16], const uint8_t iv[12],
+  //     const uint8_t *aad, size_t aad_len,
+  //     const uint8_t *plaintext, size_t plaintext_len,
+  //     uint8_t *ciphertext_and_tag_out);
+  static final int Function(Pointer<Uint8>, Pointer<Uint8>, Pointer<Uint8>, int,
+          Pointer<Uint8>, int, Pointer<Uint8>) _aesGcm128SealNative =
+      _lib.lookupFunction<
+          Int32 Function(Pointer<Uint8>, Pointer<Uint8>, Pointer<Uint8>,
+              UintPtr, Pointer<Uint8>, UintPtr, Pointer<Uint8>),
+          int Function(Pointer<Uint8>, Pointer<Uint8>, Pointer<Uint8>, int,
+              Pointer<Uint8>, int, Pointer<Uint8>)>('tp_aes128gcm_seal');
+
+  // int tp_aes128gcm_open(
+  //     const uint8_t key[16], const uint8_t iv[12],
+  //     const uint8_t *aad, size_t aad_len,
+  //     const uint8_t *ciphertext_and_tag, size_t ciphertext_and_tag_len,
+  //     uint8_t *plaintext_out, size_t *plaintext_len_out);
+  static final int Function(Pointer<Uint8>, Pointer<Uint8>, Pointer<Uint8>, int,
+          Pointer<Uint8>, int, Pointer<Uint8>, Pointer<UintPtr>)
+      _aesGcm128OpenNative = _lib.lookupFunction<
+          Int32 Function(
+              Pointer<Uint8>,
+              Pointer<Uint8>,
+              Pointer<Uint8>,
+              UintPtr,
+              Pointer<Uint8>,
+              UintPtr,
+              Pointer<Uint8>,
+              Pointer<UintPtr>),
+          int Function(
+              Pointer<Uint8>,
+              Pointer<Uint8>,
+              Pointer<Uint8>,
+              int,
+              Pointer<Uint8>,
+              int,
+              Pointer<Uint8>,
+              Pointer<UintPtr>)>('tp_aes128gcm_open');
+
   // --------------------------------------------------------------------
   // Public API (the exact signatures plan tasks 3-4 call).
   // --------------------------------------------------------------------
 
-  /// OpenSSH EtM chacha20-poly1305. [key] is 64 bytes (K_1 || K_2) and
+  /// OpenSSH EtM chacha20-poly1305. [key] is 64 bytes (K_2 || K_1: payload
+  /// key first, length key second, per PROTOCOL.chacha20poly1305) and
   /// [nonce] is 12 bytes (4 zero bytes + the sequence number big-endian),
   /// both built Dart-side per PROTOCOL.chacha20poly1305.
   ///
@@ -186,7 +226,7 @@ class NativeCrypto {
   }
 
   /// Encrypts/decrypts (chacha20 is symmetric — the same call serves both
-  /// directions) the 4-byte OpenSSH packet-length field with K_2 (key bytes
+  /// directions) the 4-byte OpenSSH packet-length field with K_1 (key bytes
   /// 32..63) at counter 0. This is the unauthenticated EtM length step the
   /// transport needs before the rest of the packet arrives.
   static Uint8List chachaCryptLength(
@@ -243,6 +283,40 @@ class NativeCrypto {
       unseal: _aesGcmOpenNative,
       key: key,
       keyLength: 32,
+      iv: iv,
+      ivLength: 12,
+      aad: aad,
+      ciphertextAndTag: ciphertextAndTag,
+    );
+  }
+
+  /// AES-128-GCM. [key] is 16 bytes, [iv] is 12 bytes (the SSH construction
+  /// `iv || seq` is built Dart-side). The tag is appended to the returned
+  /// buffer, whose length is `plaintext.length + 16`.
+  static Uint8List aesGcm128Seal(
+      Uint8List key, Uint8List iv, Uint8List aad, Uint8List plaintext) {
+    return _seal(
+      algorithm: 'AES-128-GCM',
+      seal: _aesGcm128SealNative,
+      key: key,
+      keyLength: 16,
+      iv: iv,
+      ivLength: 12,
+      aad: aad,
+      plaintext: plaintext,
+    );
+  }
+
+  /// Verifies the GCM tag (the last 16 bytes of [ciphertextAndTag]) and
+  /// decrypts. Throws [ArgumentError] on tag mismatch (see the class doc
+  /// comment).
+  static Uint8List aesGcm128Open(
+      Uint8List key, Uint8List iv, Uint8List aad, Uint8List ciphertextAndTag) {
+    return _unseal(
+      algorithm: 'AES-128-GCM',
+      unseal: _aesGcm128OpenNative,
+      key: key,
+      keyLength: 16,
       iv: iv,
       ivLength: 12,
       aad: aad,

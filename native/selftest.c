@@ -12,6 +12,8 @@
  *     the comment at the tag constant for why)
  *   - McGrew-Viega GCM test case 16 (AES-256, the NIST SP 800-38D /
  *     draft-mcgrew-gcm AES-256 20-byte-AAD case)
+ *   - McGrew-Viega GCM test case 4 (AES-128, the 20-byte-AAD counterpart
+ *     of case 16: same IV, AAD, and plaintext, half-length key)
  *   - OpenSSH construction: pinned from the fork's pure-Dart
  *     OpenSSHChaCha20Poly1305 (dartssh2, 2026-09-15) — the implementation
  *     this shim must remain byte-compatible with.
@@ -85,8 +87,8 @@ static const uint8_t rfc8439_openssh_construction_tag[16] = {
  * encryptPacket on this packet and independently cross-checked against
  * two reference oracles (a from-scratch implementation validated against
  * the RFC 8439 sections 2.8.2 and 2.5.2 vectors, and `openssl mac
- * Poly1305`): enc_len = chacha20(K_2, nonce, ctr 0) ^ length, body =
- * chacha20(K_1, nonce, ctr 1) ^ body, tag = poly1305(chacha20(K_1, nonce,
+ * Poly1305`): enc_len = chacha20(K_1, nonce, ctr 0) ^ length, body =
+ * chacha20(K_2, nonce, ctr 1) ^ body, tag = poly1305(chacha20(K_2, nonce,
  * ctr 0)[0..32], enc_len || enc_body). */
 static const uint8_t openssh_key[64] = {
     0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0a, 0x0b,
@@ -140,6 +142,23 @@ static const uint8_t gcm_ciphertext[60] = {
 static const uint8_t gcm_tag[16] = {0x76, 0xfc, 0x6e, 0xce, 0x0f, 0x4e,
                                     0x17, 0x68, 0xcd, 0xdf, 0x88, 0x53,
                                     0xbb, 0x2d, 0x55, 0x1b};
+
+/* McGrew-Viega GCM test case 4 (AES-128): the case-16 inputs (IV, 20-byte
+ * AAD, 60-byte plaintext) under the half-length key. Cross-checked
+ * byte-for-byte against OpenSSL's own crypto/evp/evptests.txt entry for
+ * this vector. */
+static const uint8_t gcm128_key[16] = {
+    0xfe, 0xff, 0xe9, 0x92, 0x86, 0x65, 0x73, 0x1c,
+    0x6d, 0x6a, 0x8f, 0x94, 0x67, 0x30, 0x83, 0x08};
+static const uint8_t gcm128_ciphertext[60] = {
+    0x42, 0x83, 0x1e, 0xc2, 0x21, 0x77, 0x74, 0x24, 0x4b, 0x72, 0x21, 0xb7,
+    0x84, 0xd0, 0xd4, 0x9c, 0xe3, 0xaa, 0x21, 0x2f, 0x2c, 0x02, 0xa4, 0xe0,
+    0x35, 0xc1, 0x7e, 0x23, 0x29, 0xac, 0xa1, 0x2e, 0x21, 0xd5, 0x14, 0xb2,
+    0x54, 0x66, 0x93, 0x1c, 0x7d, 0x8f, 0x6a, 0x5a, 0xac, 0x84, 0xaa, 0x05,
+    0x1b, 0xa3, 0x0b, 0x39, 0x6a, 0x0a, 0xac, 0x97, 0x3d, 0x58, 0xe0, 0x91};
+static const uint8_t gcm128_tag[16] = {0x5b, 0xc9, 0x4f, 0xbc, 0x32, 0x21,
+                                       0xa5, 0xdb, 0x94, 0xfa, 0xe9, 0x5a,
+                                       0xe7, 0x12, 0x1a, 0x47};
 
 int main(void) {
   uint8_t out[256];
@@ -323,6 +342,61 @@ int main(void) {
         "gcm empty open returns 0");
   check(out_len == 0, "gcm empty open length is 0");
   group_end("gcm empty/zero-length edges");
+
+  /* ---- aes128-gcm: McGrew-Viega test case 4 ---- */
+  check(tp_aes128gcm_seal(gcm128_key, gcm_iv, gcm_aad, 20, gcm_plaintext, 60,
+                          out) == 0,
+        "gcm128 seal returns 0");
+  check(memcmp(out, gcm128_ciphertext, 60) == 0, "gcm128 ciphertext matches");
+  check(memcmp(out + 60, gcm128_tag, 16) == 0, "gcm128 tag matches");
+  check(tp_aes128gcm_open(gcm128_key, gcm_iv, gcm_aad, 20, out, 76, out,
+                          &out_len) == 0,
+        "gcm128 open returns 0");
+  check(out_len == 60, "gcm128 open length is 60");
+  check(memcmp(out, gcm_plaintext, 60) == 0, "gcm128 plaintext round-trips");
+  group_end("gcm test case 4 (aes-128)");
+
+  /* ---- gcm128: tamper (tag or ciphertext byte -> -1, no output) ---- */
+  uint8_t gcm128_sealed[76];
+  check(tp_aes128gcm_seal(gcm128_key, gcm_iv, gcm_aad, 20, gcm_plaintext, 60,
+                          gcm128_sealed) == 0,
+        "gcm128 tamper setup returns 0");
+  gcm128_sealed[75] ^= 0x01; /* tag byte */
+  memset(out, 0xCC, sizeof out);
+  out_len = 0xCC; /* sentinels: open must not touch either on failure */
+  check(tp_aes128gcm_open(gcm128_key, gcm_iv, gcm_aad, 20, gcm128_sealed, 76,
+                          out, &out_len) == -1,
+        "gcm128 tampered tag returns -1");
+  check(out_len == 0xCC, "gcm128 tampered tag leaves plaintext_len untouched");
+  for (size_t i = 0; i < 60; i++) {
+    if (out[i] != 0xCC) {
+      check(0, "gcm128 tampered tag writes no plaintext bytes");
+      break;
+    }
+  }
+  gcm128_sealed[10] ^= 0x01; /* ciphertext byte */
+  out_len = 0xCC;
+  check(tp_aes128gcm_open(gcm128_key, gcm_iv, gcm_aad, 20, gcm128_sealed, 76,
+                          out, &out_len) == -1,
+        "gcm128 tampered ciphertext returns -1");
+  check(out_len == 0xCC, "gcm128 tampered ct leaves plaintext_len untouched");
+  for (size_t i = 0; i < 60; i++) {
+    if (out[i] != 0xCC) {
+      check(0, "gcm128 tampered ct writes no plaintext bytes");
+      break;
+    }
+  }
+  group_end("gcm128 tamper path");
+
+  /* ---- gcm128: empty AAD and empty plaintext ---- */
+  out_len = 99;
+  check(tp_aes128gcm_seal(gcm128_key, gcm_iv, NULL, 0, NULL, 0, out) == 0,
+        "gcm128 empty seal returns 0");
+  check(tp_aes128gcm_open(gcm128_key, gcm_iv, NULL, 0, out, 16, out + 32,
+                          &out_len) == 0,
+        "gcm128 empty open returns 0");
+  check(out_len == 0, "gcm128 empty open length is 0");
+  group_end("gcm128 empty/zero-length edges");
 
   if (failures == 0) {
     puts("ALL VECTORS OK");

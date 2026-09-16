@@ -310,12 +310,12 @@ static int tp_args_valid(const uint8_t *aad, size_t aad_len) {
 
 /*
  * Derives the Poly1305 one-time key: the first 32 bytes of the ChaCha20
- * keystream under K_1 at counter 0 (PROTOCOL.chacha20poly1305).
+ * keystream under K_2 at counter 0 (PROTOCOL.chacha20poly1305).
  */
 static int tp_poly1305_key_derive(
-    const uint8_t k1[32], const uint8_t nonce[12], uint8_t poly_key[32]) {
+    const uint8_t k2[32], const uint8_t nonce[12], uint8_t poly_key[32]) {
   static const uint8_t zeros[32] = {0};
-  return tp_chacha20_stream(k1, nonce, 0, zeros, poly_key, 32);
+  return tp_chacha20_stream(k2, nonce, 0, zeros, poly_key, 32);
 }
 
 int tp_chacha20poly1305_encrypt(
@@ -328,12 +328,12 @@ int tp_chacha20poly1305_encrypt(
   if (tp_args_valid(aad, aad_len) != 0) return -1;
   if (plaintext_len > (size_t)INT_MAX) return -1;
 
-  const uint8_t *k1 = key; /* payload key: bytes 0..31 */
+  const uint8_t *k2 = key; /* payload key: bytes 0..31 */
 
   uint8_t poly_key[32];
-  if (tp_poly1305_key_derive(k1, nonce, poly_key) != 0) return -1;
+  if (tp_poly1305_key_derive(k2, nonce, poly_key) != 0) return -1;
 
-  if (tp_chacha20_stream(k1, nonce, 1, plaintext, ciphertext_and_tag_out,
+  if (tp_chacha20_stream(k2, nonce, 1, plaintext, ciphertext_and_tag_out,
                          plaintext_len) != 0) {
     return -1;
   }
@@ -361,10 +361,10 @@ int tp_chacha20poly1305_decrypt(
 
   const size_t ct_len = ciphertext_and_tag_len - 16;
   const uint8_t *tag = ciphertext_and_tag + ct_len;
-  const uint8_t *k1 = key;
+  const uint8_t *k2 = key;
 
   uint8_t poly_key[32];
-  if (tp_poly1305_key_derive(k1, nonce, poly_key) != 0) return -1;
+  if (tp_poly1305_key_derive(k2, nonce, poly_key) != 0) return -1;
 
   /* Verify first: constant-time tag comparison, then decrypt. */
   uint8_t expected_tag[16];
@@ -376,7 +376,7 @@ int tp_chacha20poly1305_decrypt(
 
   if (CRYPTO_memcmp(expected_tag, tag, 16) != 0) return -1;
 
-  if (tp_chacha20_stream(k1, nonce, 1, ciphertext_and_tag, plaintext_out,
+  if (tp_chacha20_stream(k2, nonce, 1, ciphertext_and_tag, plaintext_out,
                          ct_len) != 0) {
     return -1;
   }
@@ -390,8 +390,8 @@ int tp_chacha20poly1305_crypt_length(
   if (key == NULL || nonce == NULL || length_in == NULL || length_out == NULL) {
     return -1;
   }
-  const uint8_t *k2 = key + 32; /* length key: bytes 32..63 */
-  return tp_chacha20_stream(k2, nonce, 0, length_in, length_out, 4);
+  const uint8_t *k1 = key + 32; /* length key: bytes 32..63 */
+  return tp_chacha20_stream(k1, nonce, 0, length_in, length_out, 4);
 }
 
 /* --------------------------------------------------------------------- */
@@ -433,18 +433,18 @@ int tp_aes256gcm_seal(
 }
 
 /*
- * Creates an AES-256-GCM EVP decrypt context initialized for `key`/`iv`
- * (12-byte IV) with `aad` fed as authenticated-only data, ready for
- * EVP_DecryptUpdate of the ciphertext. Returns NULL on failure.
+ * Creates an AES-GCM EVP decrypt context for `cipher` initialized for
+ * `key`/`iv` (12-byte IV) with `aad` fed as authenticated-only data,
+ * ready for EVP_DecryptUpdate of the ciphertext. Returns NULL on failure.
  */
 static EVP_CIPHER_CTX *tp_gcm_decrypt_ctx(
-    const uint8_t key[32], const uint8_t iv[12],
+    const EVP_CIPHER *cipher, const uint8_t *key, const uint8_t iv[12],
     const uint8_t *aad, size_t aad_len) {
   EVP_CIPHER_CTX *ctx = EVP_CIPHER_CTX_new();
   if (ctx == NULL) return NULL;
 
   int outl = 0;
-  int ok = EVP_DecryptInit_ex(ctx, EVP_aes_256_gcm(), NULL, NULL, NULL) == 1 &&
+  int ok = EVP_DecryptInit_ex(ctx, cipher, NULL, NULL, NULL) == 1 &&
            EVP_CIPHER_CTX_ctrl(ctx, EVP_CTRL_GCM_SET_IVLEN, 12, NULL) == 1 &&
            EVP_DecryptInit_ex(ctx, NULL, NULL, key, iv) == 1 &&
            (aad_len == 0 ||
@@ -486,7 +486,8 @@ int tp_aes256gcm_open(
    * twice; GCM under AES-NI / ARMv8 crypto extensions makes that
    * negligible next to the FFI crossing the caller saves.
    */
-  EVP_CIPHER_CTX *ctx = tp_gcm_decrypt_ctx(key, iv, aad, aad_len);
+  EVP_CIPHER_CTX *ctx = tp_gcm_decrypt_ctx(EVP_aes_256_gcm(), key, iv, aad,
+                                           aad_len);
   if (ctx == NULL) return -1;
 
   int outl = 0;
@@ -516,7 +517,115 @@ int tp_aes256gcm_open(
    * mirrors the just-succeeded pass 1 with a fresh context, so a failure
    * is not reachable from attacker-controlled input — if libcrypto fails
    * anyway, the contract is still guarded by cleansing the output. */
-  ctx = tp_gcm_decrypt_ctx(key, iv, aad, aad_len);
+  ctx = tp_gcm_decrypt_ctx(EVP_aes_256_gcm(), key, iv, aad, aad_len);
+  if (ctx == NULL) return -1;
+
+  ok = (ct_len == 0 ||
+        (EVP_DecryptUpdate(ctx, plaintext_out, &outl, ciphertext_and_tag,
+                           (int)ct_len) == 1 &&
+         (size_t)outl == ct_len)) &&
+       EVP_CIPHER_CTX_ctrl(ctx, EVP_CTRL_GCM_SET_TAG, 16, (void *)tag) == 1 &&
+       EVP_DecryptFinal_ex(ctx, plaintext_out + ct_len, &outl) == 1;
+
+  EVP_CIPHER_CTX_free(ctx);
+  if (!ok) {
+    OPENSSL_cleanse(plaintext_out, ct_len);
+    return -1;
+  }
+  *plaintext_len_out = ct_len;
+  return 0;
+}
+
+/* --------------------------------------------------------------------- */
+/* AES-128-GCM                                                            */
+/* --------------------------------------------------------------------- */
+
+/*
+ * Identical to tp_aes256gcm_seal with the cipher and key length swapped
+ * (the controller ruling for the aes128gcm transport swap: thin wrappers
+ * over EVP_aes_128_gcm, no new construction).
+ */
+int tp_aes128gcm_seal(
+    const uint8_t key[16], const uint8_t iv[12],
+    const uint8_t *aad, size_t aad_len,
+    const uint8_t *plaintext, size_t plaintext_len,
+    uint8_t *ciphertext_and_tag_out) {
+  if (key == NULL || iv == NULL || ciphertext_and_tag_out == NULL) return -1;
+  if (plaintext == NULL && plaintext_len != 0) return -1;
+  if (tp_args_valid(aad, aad_len) != 0) return -1;
+  if (plaintext_len > (size_t)INT_MAX) return -1;
+
+  EVP_CIPHER_CTX *ctx = EVP_CIPHER_CTX_new();
+  if (ctx == NULL) return -1;
+
+  int outl = 0;
+  int total = 0;
+  int ok = EVP_EncryptInit_ex(ctx, EVP_aes_128_gcm(), NULL, NULL, NULL) == 1 &&
+           EVP_CIPHER_CTX_ctrl(ctx, EVP_CTRL_GCM_SET_IVLEN, 12, NULL) == 1 &&
+           EVP_EncryptInit_ex(ctx, NULL, NULL, key, iv) == 1 &&
+           (aad_len == 0 ||
+            EVP_EncryptUpdate(ctx, NULL, &outl, aad, (int)aad_len) == 1) &&
+           (plaintext_len == 0 ||
+            (EVP_EncryptUpdate(ctx, ciphertext_and_tag_out, &outl, plaintext,
+                               (int)plaintext_len) == 1 &&
+             (total = outl) == (int)plaintext_len)) &&
+           EVP_EncryptFinal_ex(ctx, ciphertext_and_tag_out + total, &outl) ==
+               1 &&
+           outl == 0 &&
+           EVP_CIPHER_CTX_ctrl(ctx, EVP_CTRL_GCM_GET_TAG, 16,
+                               ciphertext_and_tag_out + total) == 1;
+
+  EVP_CIPHER_CTX_free(ctx);
+  return ok ? 0 : -1;
+}
+
+/* Identical to tp_aes256gcm_open with the cipher and key length swapped;
+ * see the verify-first comment there for why the packet is decrypted
+ * twice. */
+int tp_aes128gcm_open(
+    const uint8_t key[16], const uint8_t iv[12],
+    const uint8_t *aad, size_t aad_len,
+    const uint8_t *ciphertext_and_tag, size_t ciphertext_and_tag_len,
+    uint8_t *plaintext_out, size_t *plaintext_len_out) {
+  if (key == NULL || iv == NULL || plaintext_out == NULL ||
+      plaintext_len_out == NULL || ciphertext_and_tag == NULL) {
+    return -1;
+  }
+  if (tp_args_valid(aad, aad_len) != 0) return -1;
+  if (ciphertext_and_tag_len < 16) return -1;
+
+  const size_t ct_len = ciphertext_and_tag_len - 16;
+  if (ct_len > (size_t)INT_MAX) return -1;
+  const uint8_t *tag = ciphertext_and_tag + ct_len;
+
+  EVP_CIPHER_CTX *ctx = tp_gcm_decrypt_ctx(EVP_aes_128_gcm(), key, iv, aad,
+                                           aad_len);
+  if (ctx == NULL) return -1;
+
+  int outl = 0;
+  int ok = 1;
+  uint8_t scratch[512];
+  size_t done = 0;
+  while (done < ct_len) {
+    size_t n = ct_len - done;
+    if (n > sizeof scratch) n = sizeof scratch;
+    if (EVP_DecryptUpdate(ctx, scratch, &outl, ciphertext_and_tag + done,
+                          (int)n) != 1 ||
+        (size_t)outl != n) {
+      ok = 0;
+      break;
+    }
+    done += n;
+  }
+  if (ok) {
+    ok = EVP_CIPHER_CTX_ctrl(ctx, EVP_CTRL_GCM_SET_TAG, 16,
+                             (void *)tag) == 1 &&
+         EVP_DecryptFinal_ex(ctx, scratch, &outl) == 1;
+  }
+  EVP_CIPHER_CTX_free(ctx);
+  if (!ok) return -1; /* tag mismatch: nothing written to the caller */
+
+  ctx = tp_gcm_decrypt_ctx(EVP_aes_128_gcm(), key, iv, aad, aad_len);
   if (ctx == NULL) return -1;
 
   ok = (ct_len == 0 ||

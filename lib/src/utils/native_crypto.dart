@@ -16,14 +16,21 @@ import 'package:meta/meta.dart';
 /// There is no pure-Dart fallback and no probing beyond the documented
 /// resolution order (see [_open]).
 ///
-/// **The app packaging flow is not wired yet.** The loader asks the OS
-/// loader for the bare library name first, which is the only thing a
-/// packaged app can satisfy — but nothing puts the shim in a bundle today:
-/// no Android `jniLibs` rule, no iOS `Frameworks` phase, no CMake install.
-/// A packaged build (Android, where SSH is always used, iOS, or a desktop
-/// release bundle) therefore still cannot load the shim until one of those
-/// lands; this package's gitlink must not reach an app release build before
-/// then. See native/prebuilt/README.md and docs/DEVELOPMENT.md.
+/// **Packaging: partially wired.** The loader asks the OS loader for the
+/// bare library name first, which is what a packaged app satisfies. The
+/// `tp_sshd_crypto_flutter` package (client/packages/) now produces that
+/// bundled library for Flutter app builds on **linux, windows and macos**
+/// — its platform lanes compile this shim into the app's library directory,
+/// so a desktop release bundle loads it by soname (verified on Linux; see
+/// the package's README for the verification recipe).
+///
+/// Still unwired: **android** (the NDK ships neither OpenSSL headers nor a
+/// linkable libcrypto, so the lane needs a vendored libcrypto first — the
+/// plugin's README documents the finding) and **iOS** (no `ios/` directory
+/// in this repo). On those platforms a packaged build still cannot load the
+/// shim, so this package's gitlink must not reach an android/ios app release
+/// build until their lanes land. See native/prebuilt/README.md and
+/// docs/DEVELOPMENT.md.
 ///
 /// Auth-failure contract: the C functions return -1 on tag mismatch and this
 /// class maps that to [ArgumentError] (per the plan's loader contract).

@@ -63,11 +63,18 @@ OS loader for the bare library name first (nothing on a dev machine's search
 path), then resolves the `native/build.sh` output, and the prebuilt is the
 fallback for a tree that has no local build.
 
-Packaging is not wired yet: nothing copies this tree into an app bundle
-today. That matters most for Android and iOS, where the shim has to be bundled
-as an app library (jniLibs / Frameworks) and loaded by soname — the loader's
-directory walk cannot reach it there. Those two lanes are therefore build-only
-until the packaging work lands, and no runtime path consumes them yet.
+Packaging for Flutter app builds is now wired for **linux, windows and macos**
+by the `tp_sshd_crypto_flutter` package (client/packages/), whose platform
+lanes compile the shim from source into the app's library directory — so on
+those platforms a packaged build loads a shim it built, and `prebuilt/` serves
+the non-Flutter consumers and the test path rather than the app bundle.
+
+Still unwired: **android** (the NDK ships neither OpenSSL headers nor a
+linkable libcrypto — see the plugin's README for the finding and what the lane
+needs) and **iOS** (no `ios/` directory in this repo). There the shim has to be
+bundled as an app library (jniLibs / Frameworks) and loaded by soname, which
+the loader's directory walk cannot reach; those lanes are build-only until the
+packaging work lands, and no runtime path consumes them yet.
 
 **The app-level consequence, stated plainly.** The loader's first attempt is
 the bare library name, so a bundle that *does* ship the shim will load it. But

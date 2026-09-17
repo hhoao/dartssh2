@@ -1,13 +1,16 @@
 // Loader resolution tests for the tp_sshd_crypto shim
 // (lib/src/utils/native_crypto.dart, native/tp_sshd_crypto.c).
 //
-// The loader searches the native/build.sh output inside each search root
-// first and the shipped prebuilt (`native/prebuilt/<lane>/<file>`, produced
-// by native/ci-build-all.sh and committed per native/prebuilt/README.md)
-// second. The lane mapping is a pure function of the platform operating
-// system and ABI, so every lane is checked from any host; the last test pins
-// that the lanes this repository commits actually exist at the path the
-// loader resolves.
+// The loader asks the OS loader for the bare soname first — the packaged
+// build's layout (jniLibs / Frameworks / a bundle lib directory on the
+// loader's search path), where nothing the directory walk can reach exists.
+// Then it searches the native/build.sh output inside each search root and the
+// shipped prebuilt (`native/prebuilt/<lane>/<file>`, produced by
+// native/ci-build-all.sh and committed per native/prebuilt/README.md) second.
+// The lane mapping is a pure function of the platform operating system and
+// ABI, so every lane is checked from any host; one test pins that the lanes
+// this repository commits actually exist at the path the loader resolves, and
+// one proves the soname attempt against the platform loader itself.
 @TestOn('vm')
 library;
 
@@ -23,6 +26,34 @@ import 'package:test/test.dart';
 const _committedLanes = <String>[
   'native/prebuilt/linux/x64/libtp_sshd_crypto.so',
 ];
+
+/// The file name of the shim on this host — the name the OS loader is asked
+/// for by bare soname in a packaged build. Spelled out here rather than read
+/// back from the loader so the expectation is independent of it.
+final _hostSoname = Platform.isMacOS
+    ? 'libtp_sshd_crypto.dylib'
+    : Platform.isWindows
+        ? 'tp_sshd_crypto.dll'
+        : 'libtp_sshd_crypto.so';
+
+/// The prebuilt lane for this host ABI, or null when the matrix builds none.
+final _hostLane = NativeCrypto.prebuiltLibraryRelativePath(
+    Platform.operatingSystem, Abi.current());
+
+/// Why the soname probe cannot run on this host, or null when it can.
+///
+/// The probe steers the child process's library search path and needs a
+/// shim on this host to find, so it is limited to the lanes this repository
+/// commits and the platforms whose loader reads that variable.
+final _sonameProbeSkipReason = Platform.isWindows
+    ? 'the Windows loader searches the child PATH, which the probe does not '
+        'set up'
+    : _hostLane == null
+        ? 'the prebuild matrix has no lane for this host ABI'
+        : !File(Directory.current.uri.resolve(_hostLane!).toFilePath())
+                .existsSync()
+            ? 'the prebuilt for this host is not checked out: $_hostLane'
+            : null;
 
 void main() {
   group('prebuiltLibraryRelativePath', () {
@@ -116,5 +147,54 @@ void main() {
           reason: 'the prebuilt the loader resolves for its committed lanes '
               'is missing: $lane');
     }
+  });
+
+  group('bare soname (packaged builds)', () {
+    test('the soname is the first load attempt', () {
+      final attempts = NativeCrypto.loadAttemptsForTesting();
+      expect(attempts.first, _hostSoname,
+          reason: 'a packaged build (Android jniLibs, iOS Frameworks, a '
+              'desktop bundle) is only reachable by name, so the soname must '
+              'be tried before any path: $attempts');
+      expect(attempts.first, isNot(contains(Platform.pathSeparator)),
+          reason: 'the soname is a bare name, not a path: $attempts');
+      expect(attempts.skip(1).toList(), NativeCrypto.candidatePathsForTesting(),
+          reason: 'the file candidates must keep their documented order '
+              'behind the soname attempt');
+    });
+
+    test('the platform loader resolves the shim by that soname', () async {
+      // The mechanism the soname attempt exists for: with the shim's
+      // directory on the loader's search path — the shape of a bundled app —
+      // nothing the directory walk can reach is needed. LD_LIBRARY_PATH can
+      // only steer a process at start, hence the child.
+      final prebuiltDirectory =
+          Directory.current.uri.resolve(_hostLane!).resolve('.').toFilePath();
+      final temp = Directory.systemTemp.createTempSync('tp_sshd_soname');
+      addTearDown(() => temp.deleteSync(recursive: true));
+      final probe = File('${temp.path}/soname_probe.dart')
+        ..writeAsStringSync('''
+import 'dart:ffi';
+
+void main() {
+  final library = DynamicLibrary.open('$_hostSoname');
+  library.lookup<NativeFunction<Int32 Function()>>('tp_aes128gcm_seal');
+  print('resolved $_hostSoname');
+}
+''');
+      final result = await Process.run(
+        Platform.resolvedExecutable,
+        ['run', probe.path],
+        environment: {
+          if (Platform.isMacOS)
+            'DYLD_LIBRARY_PATH': prebuiltDirectory
+          else
+            'LD_LIBRARY_PATH': prebuiltDirectory,
+        },
+      );
+      expect(result.exitCode, 0,
+          reason: 'stdout: ${result.stdout}\nstderr: ${result.stderr}');
+      expect(result.stdout, contains('resolved $_hostSoname'));
+    }, skip: _sonameProbeSkipReason);
   });
 }

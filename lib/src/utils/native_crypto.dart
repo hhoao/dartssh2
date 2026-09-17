@@ -12,9 +12,18 @@ import 'package:meta/meta.dart';
 ///
 /// The library is a hard dependency: opening it is a late-bound static
 /// final, and the first use throws a descriptive [StateError] naming every
-/// path searched and the `native/build.sh` remedy when it cannot be opened.
+/// attempt made and the `native/build.sh` remedy when it cannot be opened.
 /// There is no pure-Dart fallback and no probing beyond the documented
 /// resolution order (see [_open]).
+///
+/// **The app packaging flow is not wired yet.** The loader asks the OS
+/// loader for the bare library name first, which is the only thing a
+/// packaged app can satisfy — but nothing puts the shim in a bundle today:
+/// no Android `jniLibs` rule, no iOS `Frameworks` phase, no CMake install.
+/// A packaged build (Android, where SSH is always used, iOS, or a desktop
+/// release bundle) therefore still cannot load the shim until one of those
+/// lands; this package's gitlink must not reach an app release build before
+/// then. See native/prebuilt/README.md and docs/DEVELOPMENT.md.
 ///
 /// Auth-failure contract: the C functions return -1 on tag mismatch and this
 /// class maps that to [ArgumentError] (per the plan's loader contract).
@@ -40,6 +49,13 @@ class NativeCrypto {
   /// dartssh2 package root, or null when this host ABI has no prebuilt lane.
   static final String? _prebuiltPath =
       prebuiltLibraryRelativePath(Platform.operatingSystem, Abi.current());
+
+  /// The shim's bare file name on this host — the first load attempt, and
+  /// the only one a packaged app can satisfy: the OS loader resolves it out
+  /// of the app bundle (Android jniLibs, iOS Frameworks, a desktop bundle's
+  /// lib directory) or the process's library search path
+  /// (`LD_LIBRARY_PATH` / `DYLD_LIBRARY_PATH` / `PATH`).
+  static final String _soname = _libraryFileName(Platform.operatingSystem);
 
   /// The remedy carried by the load-failure [StateError].
   static const String _buildCommand =
@@ -340,25 +356,32 @@ class NativeCrypto {
 
   /// Opens the shim at the documented location. Resolution order (hard,
   /// no probing beyond this):
-  /// 1. `native/<shim file>` — the `native/build.sh` output — found by
+  /// 1. The bare library name (`_soname`) — what the OS loader resolves out
+  ///    of a packaged app: Android's jniLibs, an iOS Frameworks directory, a
+  ///    desktop bundle's lib directory, or the process's library search path.
+  ///    Nothing the directory walk below can reach exists in those layouts,
+  ///    so this attempt is the one that succeeds there and it comes first.
+  ///    It is a no-op failure on a checkout that has not bundled the shim,
+  ///    where the file candidates are the whole resolution.
+  /// 2. `native/<shim file>` — the `native/build.sh` output — found by
   ///    walking up from the current directory and from the running script's
   ///    directory (when [Platform.script] is a real file URL; under
   ///    `dart test` the script URL is compiled kernel in a temp directory,
   ///    so the working-directory walk is what finds the library).
-  /// 2. `native/prebuilt/<platform>/<arch>/<shim file>` — the shipped
+  /// 3. `native/prebuilt/<platform>/<arch>/<shim file>` — the shipped
   ///    prebuilt, the distribution layout (produced by
   ///    native/ci-build-all.sh, committed per native/prebuilt/README.md) —
   ///    in the same walk, right after the local build of that directory, so
   ///    a freshly built shim always wins over a stale prebuilt. Null on
   ///    platforms with no prebuilt lane (see
   ///    [prebuiltLibraryRelativePath]).
-  /// 3. Along the same walk, every `.dart_tool/package_config.json` names
+  /// 4. Along the same walk, every `.dart_tool/package_config.json` names
   ///    the dartssh2 package root: the shim inside it is a candidate. This
   ///    serves `dart run` of entrypoints in *other* packages that depend on
   ///    dartssh2 (e.g. tp_sshd's `dart run example/demo_sshd.dart`) —
   ///    `dart run` does NOT set [Platform.packageConfig], but the config it
   ///    resolved sits in the `.dart_tool` directory of that package.
-  /// 4. The dartssh2 package root recorded in [Platform.packageConfig]
+  /// 5. The dartssh2 package root recorded in [Platform.packageConfig]
   ///    (what `dart test` and `dart --packages` set). This serves test
   ///    suites of dependent packages (e.g. tp_sshd's `dart test`).
   ///
@@ -366,23 +389,52 @@ class NativeCrypto {
   /// path walk from a sibling package can reach — hence the package-config
   /// strategies on top of the walk.
   ///
+  /// Every attempt is made before failing, and the two failure modes are
+  /// reported apart: nothing found anywhere (the shim is missing) versus a
+  /// candidate that is present but the loader refuses it (a dlopen failure —
+  /// typically a missing libcrypto at runtime).
+  ///
   /// Assumption: direct runs of this package's own tests and tools start
   /// from a directory at or below the dartssh2 package root (the fork's own
   /// `dart test` gate always runs from `client/packages/dartssh2`), and
   /// dependent packages resolve through their own package config.
   static DynamicLibrary _open() {
-    final searched = <String>[];
+    // Insertion-ordered: the same path is reached by several strategies (the
+    // walk, the package configs), and a failure report that repeats it is
+    // noise.
+    final searched = <String>{};
+
+    searched.add(_soname);
+    try {
+      return DynamicLibrary.open(_soname);
+    } on Object {
+      // No shim on the loader's search path, which is every checkout that
+      // has not bundled one. The file candidates below are the resolution
+      // for those; a packaged app returns from here.
+    }
+
+    final unloadable = <String>{};
     for (final candidate in _candidatePaths()) {
       searched.add(candidate);
-      if (File(candidate).existsSync()) {
-        try {
-          return DynamicLibrary.open(candidate);
-        } on Object catch (error) {
-          throw StateError(
-              'Failed to open $_libraryPath at $candidate: $error. '
-              'If the shim is stale, rebuild it with: $_buildCommand');
-        }
+      if (!File(candidate).existsSync()) continue;
+      try {
+        return DynamicLibrary.open(candidate);
+      } on Object catch (error) {
+        // The file is there and the loader refused it — a load failure
+        // rather than a missing shim. Remember it and keep walking: another
+        // candidate (the shipped prebuilt behind a stale local build) may
+        // still load, and only the reported failure should name them all.
+        unloadable.add('$candidate ($error)');
       }
+    }
+    if (unloadable.isNotEmpty) {
+      throw StateError(
+          '$_libraryPath could not be loaded (hard dependency, no fallback). '
+          'Found but not loadable: ${unloadable.join('; ')}. '
+          'Searched: ${searched.join(', ')}. '
+          'A dlopen failure on a file that exists is usually a missing '
+          'runtime dependency, not a missing shim (the linux/x64 prebuilt '
+          'needs OpenSSL 3\'s libcrypto.so.3). Rebuild it with: $_buildCommand');
     }
     throw StateError('$_libraryPath not found (hard dependency, no fallback). '
         'Searched: ${searched.join(', ')}. '
@@ -409,6 +461,14 @@ class NativeCrypto {
   /// test/src/native_crypto_loader_test.dart without filesystem setup.
   @visibleForTesting
   static List<String> candidatePathsForTesting() => _candidatePaths().toList();
+
+  /// Every load attempt [DynamicLibrary.open] is given, in resolution order:
+  /// the bare library name the OS loader resolves first (the packaged
+  /// build's layout), then [candidatePathsForTesting]. Exposed for the same
+  /// reason, so that ordering is pinned without filesystem setup.
+  @visibleForTesting
+  static List<String> loadAttemptsForTesting() =>
+      [_soname, ..._candidatePaths()];
 
   /// The shim candidates inside [directoryUri], in order: the local build
   /// output, then the shipped prebuilt.

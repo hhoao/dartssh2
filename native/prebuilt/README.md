@@ -25,6 +25,21 @@ libcrypto): the linux and macOS artifacts link that platform's libcrypto,
 while the windows and android ones are static, since neither platform offers
 an app a libcrypto it may link against.
 
+**Runtime floor of the linked lanes.** The committed `linux/x64` artifact has
+`DT_NEEDED libcrypto.so.3`, i.e. it needs **OpenSSL 3** at load time — it was
+built against OpenSSL 3.5.5, and OpenSSL 1.1 hosts fail the load, not the
+KAT:
+
+```bash
+objdump -p native/prebuilt/linux/x64/libtp_sshd_crypto.so | grep NEEDED
+#   NEEDED               libcrypto.so.3
+```
+
+A `dlopen` failure saying so (`libcrypto.so.3: cannot open shared object
+file`, or the loader's equivalent) is the shim's dependency missing rather than
+the shim missing; the loader's failure message names that distinction. The
+macOS lane links the libcrypto of the runner's SDK.
+
 ## Regenerating
 
 ```bash
@@ -43,12 +58,23 @@ build artifact; a maintainer copies the tree in and commits it. That is the
 same policy as the neighboring `flutter_pty_new` package: the binaries live
 in git, the sources and the build script are the source of truth.
 
-`dart test` and `dart run` do **not** need these prebuilts: they resolve the
-`native/build.sh` output first (see the resolution order in the loader), and
-the prebuilt is the fallback for a tree that has no local build.
+`dart test` and `dart run` do **not** need these prebuilts: the loader asks the
+OS loader for the bare library name first (nothing on a dev machine's search
+path), then resolves the `native/build.sh` output, and the prebuilt is the
+fallback for a tree that has no local build.
 
 Packaging is not wired yet: nothing copies this tree into an app bundle
 today. That matters most for Android and iOS, where the shim has to be bundled
 as an app library (jniLibs / Frameworks) and loaded by soname — the loader's
 directory walk cannot reach it there. Those two lanes are therefore build-only
 until the packaging work lands, and no runtime path consumes them yet.
+
+**The app-level consequence, stated plainly.** The loader's first attempt is
+the bare library name, so a bundle that *does* ship the shim will load it. But
+nothing ships it: there is no gradle `jniLibs` rule, no iOS `Frameworks` phase,
+no CMake install rule anywhere in this repository, and wiring one is separate
+work that is not done. A **packaged** build — Android, where SSH is always
+used, iOS, or a desktop release bundle — therefore still cannot load the shim,
+and this fork's gitlink must not reach an app release build until the bundling
+lands. On an unpackaged tree (`dart test`, `dart run`, the examples) the local
+build is the resolution and none of this applies.

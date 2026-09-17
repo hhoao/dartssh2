@@ -17,7 +17,8 @@ doc/api/
 
 .vscode
 
-coverage
+# The dart test --coverage output directory, not any file called "coverage"
+coverage/
 
 # Locally built native shim artifacts (output of native/build.sh and the
 # native/selftest.c compile; the sources ARE committed). One name per
@@ -28,7 +29,6 @@ native/libtp_sshd_crypto.dylib
 native/tp_sshd_crypto.dll
 native/selftest
 native/selftest.exe
-native/gcm_diff
 
 # native/prebuilt/** is committed on purpose (the shipped artifacts, see
 # native/prebuilt/README.md) — do not add a blanket native/ rule here.

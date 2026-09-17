@@ -15,14 +15,14 @@
 </p>
 
 <p style="text-align: center;">
-SSH and SFTP client written in pure Dart, aiming to be feature-rich as well as easy to use.
+SSH and SFTP client for Dart and Flutter, aiming to be feature-rich as well as easy to use.
 </p>
 
 > **dartssh2** is now a complete rewrite of [dartssh].
 
 ## ✨ Features
 
--  **Pure Dart**: Runs on the Dart VM, Flutter and the web. Browser support is checked in CI against a real OpenSSH server, see [Web support](#web-support).
+-  **Dart and Flutter**: Runs on the Dart VM and in Flutter on desktop and mobile. The packet ciphers are native (a small libcrypto FFI shim), so the web is **not** supported — see [Web is not supported](#web-is-not-supported).
 -  **SSH Session**: Executing commands, spawning shells, setting environment variables, pseudo terminals, etc.
 -  **Authentication**: Supports password, in-memory private keys (`SSHKeyPair`), external asynchronous identities (`SSHIdentity` for Secure Enclave, YubiKey/FIDO2, smart cards, OS agents), RFC 4252 §7.8 public-key probing, RFC 4252 §9 hostbased authentication, and keyboard-interactive authentication.
 -  **Forwarding**: Supports local forwarding, remote forwarding, and dynamic forwarding (SOCKS5 CONNECT).
@@ -123,9 +123,9 @@ void main() async {
 }
 ```
 
-> Note: `SSHSocket.connect()` uses native TCP sockets (`dart:io`) and is not
-> available on Flutter Web / Dart Web. See [Web support](#web-support) below
-> for browser-compatible transport options.
+> Note: `SSHSocket.connect()` uses native TCP sockets (`dart:io`), so it is
+> VM-only. dartssh2 as a whole does not run on the web — see
+> [Web is not supported](#web-is-not-supported).
 
 > `SSHSocket` is an interface and it's possible to implement your own `SSHSocket` if you want to use a different underlying transport rather than standard TCP socket. For example WebSocket or Unix domain socket.
 
@@ -165,36 +165,20 @@ already trust end to end.
 > `disableHostkeyVerification: true` is a separate and stronger opt-out: it
 > skips the signature check as well. Do not use it outside of local testing.
 
-### Web support
+### Web is not supported
 
-dartssh2 runs on Flutter Web and Dart Web. The protocol, authentication,
-sessions, channel forwarding and SFTP all work compiled to JavaScript, and CI
-checks it rather than assuming it: on every pull request a browser completes a
-handshake, runs a command, holds an `aes256-gcm` session and round-trips a file
-over SFTP against a real OpenSSH server.
+dartssh2 does not run on Flutter Web or Dart Web. The SSH packet ciphers
+(OpenSSH `chacha20-poly1305@openssh.com`, AES-128/256-GCM) are native: a small
+C shim over libcrypto, reached through `dart:ffi`. `dart:ffi` has no dart2js
+implementation, so a web build fails to compile rather than degrading, and
+there is no pure-Dart cipher path left to fall back to.
 
-**You have to supply the transport.** Browsers cannot open TCP sockets, so this
-fails:
-
-```dart
-await SSHSocket.connect('host', 22);
-```
-
-`SSHSocket` is an interface, so give it something a browser does have, normally
-a WebSocket to a proxy that bridges to your SSH endpoint. For a minimal working
-pair of both ends, see [`tool/ws_bridge.dart`](tool/ws_bridge.dart) and the
-socket in
-[`test/src/integration/web_interop_test.dart`](test/src/integration/web_interop_test.dart).
-
-Two things are not available in a browser:
-
-- `chacha20-poly1305@openssh.com`, because PointyCastle's Poly1305 needs
-  full-width 64-bit integers. It sits third in the default cipher list, so
-  AES-GCM or AES-CTR is negotiated instead and nothing needs doing. Only
-  pinning it explicitly will fail.
-- `SftpFile.downloadToRandomAccess`, which takes a `dart:io`
-  `RandomAccessFile`, and there is no local file to hand it. Use
-  `SftpFile.downloadTo`, which takes a sink, or `SftpFile.read`.
+Use dartssh2 on the Dart VM — the command line, Flutter desktop and Flutter
+mobile. Desktop and mobile builds load the shim from the build tree (see
+[`native/build.sh`](native/build.sh)); bundling it into a *packaged* app
+(Android `jniLibs`, iOS `Frameworks`, a desktop bundle) is not wired up in this
+fork yet, so a release build of an app that embeds it cannot load the shim
+until that work lands.
 
 ### Customize client SSH identification
 

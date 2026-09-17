@@ -291,7 +291,8 @@ void main() {
       transport.close();
     });
 
-    test('a channel message during a non-strict initial exchange draws UNIMPLEMENTED',
+    test(
+        'a channel message during a non-strict initial exchange draws UNIMPLEMENTED',
         () async {
       final socket = _CaptureSSHSocket();
       final received = <int>[];
@@ -322,7 +323,8 @@ void main() {
   });
 
   group('rekey inbound queue cap (final-review finding 1)', () {
-    test('a channel-data flood during a stalled rekey tears the connection '
+    test(
+        'a channel-data flood during a stalled rekey tears the connection '
         'down at the cap', () async {
       // Hostile-peer shape: KEXINIT out, the exchange stalled (their
       // NEWKEYS never arrives), channel data flooding in. The queue must
@@ -477,7 +479,8 @@ void main() {
       // the exchange (kex.c:kex_input_kexinit): the duplicate is answered
       // UNIMPLEMENTED, the in-flight negotiation is untouched.
       expect(sentUnimplemented(socket), isTrue);
-      expect(getPrivate<Uint8List>(transport, '_remoteKexInit'), same(sentinel));
+      expect(
+          getPrivate<Uint8List>(transport, '_remoteKexInit'), same(sentinel));
       expect(getPrivate<bool>(transport, '_kexInProgress'), isTrue);
       expect(transport.isClosed, isFalse);
 

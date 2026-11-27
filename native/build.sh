@@ -22,6 +22,8 @@
 #            macOS universal binary or "-I$OPENSSL_ROOT_DIR/include" for a
 #            cross build
 #   LDFLAGS  extra linker flags, e.g. "-L$OPENSSL_ROOT_DIR/lib"
+#   LIBS     platform libraries appended after -lcrypto, e.g. "-lws2_32" for a
+#            static Windows libcrypto
 #   LIB_NAME output file name (default: per the host platform above)
 #
 # The plain `./build.sh` (Linux/macOS local build, one `cc -O2 -shared -fPIC`
@@ -42,8 +44,11 @@ esac
 lib_name="${LIB_NAME:-$default_lib_name}"
 
 out="$out_dir/$lib_name"
-# shellcheck disable=SC2086  # CFLAGS/LDFLAGS are deliberately word-split.
+# LIBS follows -lcrypto on purpose: a static libcrypto references platform
+# symbols (winsock and friends on Windows) and ld does not rescan archives it
+# has already passed, so those libraries must come after it.
+# shellcheck disable=SC2086  # CFLAGS/LDFLAGS/LIBS are deliberately word-split.
 "${CC:-cc}" -O2 -shared -fPIC ${CFLAGS:-} \
-  "$script_dir/tp_sshd_crypto.c" -o "$out" ${LDFLAGS:-} -lcrypto
+  "$script_dir/tp_sshd_crypto.c" -o "$out" ${LDFLAGS:-} -lcrypto ${LIBS:-}
 
 echo "$out"

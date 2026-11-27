@@ -322,7 +322,7 @@ build_lane() {
   # Lane toolchain: the host-native linux-x64 and macos lanes link the system
   # libcrypto, the cross lanes take headers and libraries from
   # OPENSSL_ROOT_DIR.
-  local cc cflags="" ldflags=""
+  local cc cflags="" ldflags="" libs=""
   case "$lane" in
     linux-x64 | linux-arm64)
       cc="${CC:-cc}"
@@ -338,7 +338,8 @@ build_lane() {
     windows-x64)
       cc="$(mingw_gcc)"
       cflags="-I$OPENSSL_ROOT_DIR/include"
-      ldflags="-L$OPENSSL_ROOT_DIR/lib -lws2_32 -lcrypt32 -lbcrypt -lgdi32 -luser32"
+      ldflags="-L$OPENSSL_ROOT_DIR/lib"
+      libs="-lws2_32 -lcrypt32 -lbcrypt -lgdi32 -luser32"
       ;;
     android-arm64-v8a | android-x86_64)
       if [[ "$lane" == android-arm64-v8a ]]; then
@@ -355,7 +356,7 @@ build_lane() {
   mkdir -p "$out_dir"
   log "lane $lane: building $platform/$arch with $cc"
   artifact="$(LIB_NAME="$lib_name" CC="$cc" CFLAGS="$cflags" LDFLAGS="$ldflags" \
-    "$script_dir/build.sh" "$out_dir")"
+    LIBS="$libs" "$script_dir/build.sh" "$out_dir")"
   [[ "$(basename "$artifact")" == "$lib_name" ]] ||
     die "build.sh produced $artifact, expected .../$lib_name"
 

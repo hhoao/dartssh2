@@ -21,7 +21,10 @@
 #   CFLAGS   extra compiler flags, e.g. "-arch arm64 -arch x86_64" for a
 #            macOS universal binary or "-I$OPENSSL_ROOT_DIR/include" for a
 #            cross build
-#   LDFLAGS  extra linker flags, e.g. "-L$OPENSSL_ROOT_DIR/lib"
+#   LDFLAGS  extra linker flags, e.g. "-L$OPENSSL_ROOT_DIR/lib". Library
+#            search paths (-L..., -Wl,...) are placed before -lcrypto and
+#            library flags (-l...) after it, so a static libcrypto's OS-library
+#            dependencies (e.g. ws2_32 on MinGW) resolve.
 #   LIB_NAME output file name (default: per the host platform above)
 #
 # The plain `./build.sh` (Linux/macOS local build, one `cc -O2 -shared -fPIC`
@@ -42,8 +45,23 @@ esac
 lib_name="${LIB_NAME:-$default_lib_name}"
 
 out="$out_dir/$lib_name"
-# shellcheck disable=SC2086  # CFLAGS/LDFLAGS are deliberately word-split.
+
+# Split LDFLAGS so library search paths (-L..., -Wl,...) come *before*
+# -lcrypto while library flags (-l...) trail it. A static libcrypto references
+# OS libraries (for example ws2_32/crypt32 on MinGW), and the linker only pulls
+# those archive members in when they appear after the libcrypto that needs them.
+ldflags_paths=""
+ldflags_libs=""
+for flag in ${LDFLAGS:-}; do
+  case "$flag" in
+    -L* | -Wl,*) ldflags_paths="$ldflags_paths $flag" ;;
+    *) ldflags_libs="$ldflags_libs $flag" ;;
+  esac
+done
+
+# shellcheck disable=SC2086  # CFLAGS / split LDFLAGS are deliberately word-split.
 "${CC:-cc}" -O2 -shared -fPIC ${CFLAGS:-} \
-  "$script_dir/tp_sshd_crypto.c" -o "$out" ${LDFLAGS:-} -lcrypto
+  "$script_dir/tp_sshd_crypto.c" -o "$out" \
+  $ldflags_paths -lcrypto $ldflags_libs
 
 echo "$out"
